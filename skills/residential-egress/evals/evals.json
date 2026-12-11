@@ -1,0 +1,54 @@
+{
+  "skill": "residential-egress",
+  "version": "1.0.0",
+  "test_cases": [
+    {
+      "name": "vpn_gate_setup",
+      "input": "Help me set up a Japanese residential IP pool using VPN Gate",
+      "assertions": [
+        "Runs or references preflight doctor / asset triage before choosing a mode",
+        "References erick-hj010/vpngate-auto-sub GitHub or `npx skills add erick-hj010/vpngate-auto-sub`",
+        "Mentions the four deployment modes (airport merge, VPS gateway, direct subscription, Cloudflare Worker front)",
+        "Enforces Mihomo >= 1.19.34 for OpenVPN outbound support",
+        "Requires exit IP validation via check-ip before handoff"
+      ]
+    },
+    {
+      "name": "urnetwork_pin",
+      "input": "Create a pinned clean US residential proxy with URnetwork free tier",
+      "assertions": [
+        "Uses auth-code login flow (https://ur.io/app/account/settings) and masked credential handling",
+        "Notes 1 active hosted proxy and HTTPS-only free-tier limits (30 GiB/day)",
+        "Uses `initial_device_state.location.connect_location_id.client_id` or `scripts/egress.py urnetwork`",
+        "Checks HTTP 200 error objects rather than only HTTP status codes",
+        "Includes 3x stability check, ISP/hosting check, and Scamalytics fraud score guidance"
+      ]
+    },
+    {
+      "name": "quality_check",
+      "input": "Verify if this IP is a clean residential exit",
+      "assertions": [
+        "Uses `scripts/egress.py check-ip` or checks hosting flag, proxy flag, PTR, and fraud score",
+        "Recommends Scamalytics (fraud score <= 10) and ip-api verification",
+        "Flags datacenter hosting or public-vpn relays as rejected for registration"
+      ]
+    },
+    {
+      "name": "ovpn_security_audit",
+      "input": "Check if this downloaded VPN Gate .ovpn file is safe to run locally with OpenVPN",
+      "assertions": [
+        "Runs `scripts/egress.py ovpn-audit` before local OpenVPN execution",
+        "Checks for dangerous directives such as script-security, up, down, or plugin",
+        "Offers `--sanitize-out` to strip critical directives"
+      ]
+    },
+    {
+      "name": "clash_tls_mismatch",
+      "input": "My URnetwork HTTP proxy throws a TLS handshake error in Clash/Mihomo",
+      "assertions": [
+        "Identifies `tls: true` on plain `http_proxy_port` as the root cause",
+        "Recommends `urnetwork export --format clash` with `tls: false` for HTTP or switching to `https_proxy_port` with `tls: true`"
+      ]
+    }
+  ]
+}

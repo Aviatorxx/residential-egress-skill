@@ -1,0 +1,26 @@
+# Local drafts & archived originals
+.archive/
+*.tar.gz
+*.zip
+
+# Python artifacts
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+
+# Local credentials, ledgers, and exported configs (never commit!)
+*urnetwork*.json
+*egress-audit*.jsonl
+*.ovpn
+vpngate-*.yaml
+*secret*
+.env
+.env.*
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/

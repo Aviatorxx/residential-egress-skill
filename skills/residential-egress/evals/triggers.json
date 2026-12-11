@@ -1,0 +1,17 @@
+{
+  "skill": "residential-egress",
+  "version": "1.0.0",
+  "test_cases": [
+    {"input": "I need a clean home broadband IP for account registration", "should_trigger": true},
+    {"input": "Set up residential proxy from VPN Gate or URnetwork", "should_trigger": true},
+    {"input": "How to get Japanese residential exit with vpngate-auto-sub", "should_trigger": true},
+    {"input": "帮我配一个干净的美国住宅家宽 IP 出口，导入 Clash/Shadowrocket", "should_trigger": true},
+    {"input": "用 URnetwork 免费版固定一个日本家宽节点并检测 IP 纯净度", "should_trigger": true},
+    {"input": "Audit this .ovpn file from VPN Gate before running OpenVPN", "should_trigger": true},
+    {"input": "Check if my proxy exits on a residential ISP or datacenter", "should_trigger": true},
+    {"input": "What's the weather today", "should_trigger": false},
+    {"input": "Write a Python script for data analysis", "should_trigger": false},
+    {"input": "Configure Nginx reverse proxy for my React app", "should_trigger": false},
+    {"input": "Debug a Kubernetes ingress TLS certificate", "should_trigger": false}
+  ]
+}
