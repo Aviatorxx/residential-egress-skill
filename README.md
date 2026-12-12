@@ -57,6 +57,7 @@ python3 "$HOME/.agents/skills/residential-egress/scripts/egress.py" --version
 Once installed, tell your agent what you already have and which country you want to exit from. It will check live supply, preview payloads offline, keep credentials off command arguments, and report missing evidence rather than guessing.
 
 - *"Check live US supply on URnetwork, preview a pinned create payload offline, then check the hosted proxy in memory with `--expect-country US --strict` and write the Clash config to `~/us-egress.yaml`."*
+- *"Harvest top 8 Japan + 8 Korea non-datacenter VPN Gate candidates (audit every `.ovpn` first), build a Mihomo auto-failover subscription chained via my `Airport` group to `~/jp-kr-home.yaml`, then verify my active exit on `http://127.0.0.1:7890`."*
 - *"I have a Hong Kong Linux VPS (1 vCPU, 1 GB RAM). Pick the right `vpngate-auto-sub` deployment mode and verify my local listener on `http://127.0.0.1:7890` against Japan."*
 - *"Audit `candidate.ovpn`, write a filtered `0600` copy for review, and check whether my proxy keeps the same IP across two sessions."*
 
@@ -66,7 +67,7 @@ Once installed, tell your agent what you already have and which country you want
 | --- | --- | --- |
 | **URnetwork Operator API** (`api.bringyour.com`) | Pinning a single US or European residential HTTPS exit, checking it in memory by `--urnetwork-client-id`, and exporting private `0600` client configs. Live supply has ~20,300 US providers. | Always check `urnetwork list` for current account plan and active slots before creating. Free plans are typically limited to 1 active HTTPS proxy (SOCKS5, WireGuard, and `unique_exit` require Pro). Japan currently has only ~2 to 3 providers. |
 | **URnetwork MCPv2** (`mcp.bringyour.com`) | Quick geo-aware web fetches inside MCP-capable harnesses via browser OAuth (`providerLocations` and `fetch`). | `fetch` executes on URnetwork's server, which sees the URL, page body, and cookies. Enable separately via [`.mcp.json`](.mcp.json). |
-| **VPN Gate via [`vpngate-auto-sub`](https://github.com/erick-hj010/vpngate-auto-sub)** | Building an auto-refreshing Japanese (or chosen country) Mihomo pool across 4 modes (airport merge, foreign VPS gateway, overseas direct, Cloudflare Worker front). | Volunteer nodes drop often. Mainland direct OpenVPN handshakes get blocked, the actual Mihomo core must be **>= 1.19.34**, and a remote VPS does not imply local direct connectivity (`--has-vps`, not `--overseas`). |
+| **VPN Gate (built-in `vpngate harvest` / `build-sub` + [`vpngate-auto-sub`](https://github.com/erick-hj010/vpngate-auto-sub))** | Harvesting multi-country (e.g. JP/KR) non-datacenter pools with `ovpn-audit` + HTTPS IPQuery/rDNS filtering, building Mihomo `url-test` / `fallback` / `select` subscriptions with optional `--dialer-proxy` airport chaining, or triaging VPS/Worker automation. | Volunteer nodes drop often. Direct OpenVPN handshakes or `vpngate.net` feeds can be blocked from restricted networks (pass `--proxy` / `--proxy-stdin`), the actual Mihomo core must be **>= 1.19.34**, and a remote VPS does not imply local direct connectivity (`--has-vps`, not `--overseas`). |
 
 Check live country supply anonymously before creating an account:
 
@@ -109,6 +110,10 @@ curl -q -K "$HOME/egress.curlrc"
 
 # Audit a downloaded .ovpn file (or Base64 VPN Gate string via `- --base64`)
 $CLI ovpn-audit candidate.ovpn --sanitize-out "$HOME/filtered.ovpn" --json
+
+# Harvest clean JP + KR VPN Gate candidates (audited .ovpn + HTTPS IPQuery/rDNS) and build a Mihomo 0600 subscription
+$CLI vpngate harvest --countries JP,KR --per-country 8 --proxy http://127.0.0.1:7890 --out-json "$HOME/vpngate-pool.json" --json
+$CLI vpngate build-sub --from-json "$HOME/vpngate-pool.json" --dialer-proxy "Airport" --out "$HOME/vpngate-jp-kr.yaml" --json
 ```
 
 </details>

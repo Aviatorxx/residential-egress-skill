@@ -6,7 +6,8 @@ Provides deterministic, machine-readable (--json) helpers for:
   2. Exit IP stability, ISP/hosting/proxy, PTR, and audit-ledger verification (`check-ip`)
   3. OpenVPN (.ovpn) security auditing & sanitization (`ovpn-audit`)
   4. URnetwork Operator API workflows (`urnetwork login|locations|providers|create|list|remove|rotate|export`)
-  5. VPN Gate (vpngate-auto-sub / vpngate-home) 4-mode asset triage (`vpngate decide`)
+  5. VPN Gate asset triage, safe residential harvesting, and Mihomo subscription generation
+     (`vpngate decide|harvest|build-sub`)
 
 Requires Python 3.9+ standard library only. Uses `curl --config -` (stdin) for proxy
 probes. Use --proxy-stdin or --proxy-user-stdin to keep secrets out of Python argv.
@@ -16,7 +17,9 @@ from __future__ import annotations
 
 import argparse
 import base64
+import csv
 import datetime as dt
+import io
 import ipaddress
 import json
 import os
@@ -37,8 +40,9 @@ import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-VERSION = "2.0.0"
+VERSION = "2.1.0"
 URNETWORK_API_BASE = os.environ.get("URNETWORK_API_BASE", "https://api.bringyour.com").rstrip("/")
+VPNGATE_FEED_URL = os.environ.get("VPNGATE_FEED_URL", "https://www.vpngate.net/api/iphone/")
 DEFAULT_CONFIG_DIR = Path(
     os.environ.get("RESIDENTIAL_EGRESS_CONFIG_DIR", str(Path.home() / ".config" / "residential-egress"))
 )
@@ -132,6 +136,13 @@ RESIDENTIAL_PTR_PATTERNS = [
     r"\.telus\.net$",
     r"\.rogers\.com$",
     r"\.hinet\.net$",
+    r"\.kornet\.net$",
+    r"\.hanaro\.com$",
+    r"\.skbroadband\.com$",
+    r"\.dacom\.net$",
+    r"\.lgdacom\.net$",
+    r"\.boranet\.net$",
+    r"\.powercomm\.com$",
 ]
 
 # Known datacenter / cloud PTR or org signals
@@ -1694,6 +1705,751 @@ def cmd_vpngate_decide(args: argparse.Namespace) -> int:
     return 0
 
 
+MIHOMO_IGNORED_OVPN_OPTIONS = {
+    "comp-lzo",
+    "compress",
+    "route",
+    "route-delay",
+    "redirect-gateway",
+    "dhcp-option",
+}
+MIHOMO_ALLOWED_CIPHERS = {
+    "AES-128-CBC",
+    "AES-192-CBC",
+    "AES-256-CBC",
+    "AES-128-GCM",
+    "AES-192-GCM",
+    "AES-256-GCM",
+    "CHACHA20-POLY1305",
+}
+MIHOMO_ALLOWED_AUTHS = {"SHA1", "SHA224", "SHA256", "SHA384", "SHA512", "MD5"}
+VPNGATE_DC_KEYWORDS = (
+    "amazon",
+    "aws",
+    "google cloud",
+    "digitalocean",
+    "vultr",
+    "linode",
+    "akamai connected cloud",
+    "hetzner",
+    "ovh",
+    "oracle cloud",
+    "microsoft corporation",
+    "choopa",
+    "contabo",
+    "datacenter",
+    "hosting",
+    "sakura internet",
+    "gmo internet",
+    "conoha",
+    "kagoya",
+    "idc frontier",
+    "alibaba",
+    "tencent",
+    "huawei cloud",
+)
+
+
+def parse_countries_arg(raw: str) -> List[str]:
+    codes: List[str] = []
+    for part in (raw or "").split(","):
+        cc = part.strip().upper()
+        if not cc:
+            continue
+        if not re.fullmatch(r"[A-Z]{2}", cc):
+            raise InputError("Use comma-separated two-letter ISO country codes (e.g. JP or JP,KR).")
+        if cc not in codes:
+            codes.append(cc)
+    if not codes:
+        raise InputError("Provide at least one two-letter ISO country code.")
+    return codes
+
+
+def fetch_vpngate_csv(
+    *,
+    feed_url: str = VPNGATE_FEED_URL,
+    csv_file: Optional[str] = None,
+    proxy: Optional[str] = None,
+    proxy_user: Optional[str] = None,
+    timeout: int = 20,
+) -> str:
+    """Fetch VPN Gate CSV via local file, HTTPS direct, or proxied curl (no secret args)."""
+    max_bytes = 16 * 1024 * 1024
+    if csv_file:
+        path = Path(csv_file)
+        with path.open("rb") as fh:
+            raw = fh.read(max_bytes + 1)
+        if len(raw) > max_bytes:
+            raise InputError("VPN Gate CSV file exceeds 16 MiB.")
+        return raw.decode("utf-8", errors="replace")
+
+    parts = checked_url(feed_url, loopback=True)
+    if proxy:
+        checked_url(proxy, proxy=True)
+        if proxy_user is not None and (
+            ":" not in proxy_user or re.search(r"[\x00-\x1f\x7f]", proxy_user)
+        ):
+            raise InputError("Proxy credentials require a single user:password line.")
+        curl = shutil.which("curl")
+        if not curl:
+            raise ResponseError("curl is required to fetch VPN Gate via --proxy.")
+        config = [
+            "silent",
+            "fail",
+            "globoff",
+            f"max-filesize = {max_bytes}",
+            f"max-time = {timeout}",
+            f'user-agent = "residential-egress-cli/{VERSION}"',
+        ]
+        for key, value in (("url", feed_url), ("proxy", proxy), ("proxy-user", proxy_user)):
+            if value is not None:
+                escaped = value.replace("\\", "\\\\").replace('"', '\\"')
+                config.append(f'{key} = "{escaped}"')
+        try:
+            proc = subprocess.run(
+                [curl, "-q", "--noproxy", "", "--config", "-"],
+                input="\n".join(config) + "\n",
+                capture_output=True,
+                timeout=timeout + 5,
+                env={k: v for k, v in os.environ.items() if not k.startswith("URNETWORK_")},
+            )
+        except subprocess.TimeoutExpired:
+            raise ResponseError("VPN Gate feed fetch timed out.") from None
+        if proc.returncode:
+            raise ResponseError(
+                f"Failed to fetch VPN Gate feed via proxy (curl exit {proc.returncode})."
+            )
+        if len(proc.stdout) > max_bytes:
+            raise ResponseError("VPN Gate feed exceeded 16 MiB limit.")
+        return proc.stdout.decode("utf-8", errors="replace")
+
+    req = urllib.request.Request(
+        feed_url,
+        headers={"User-Agent": f"residential-egress-cli/{VERSION}"},
+    )
+    handlers = [NoRedirect()]
+    if parts.hostname in ("127.0.0.1", "::1"):
+        handlers.append(urllib.request.ProxyHandler({}))
+    client = urllib.request.build_opener(*handlers)
+    try:
+        with client.open(req, timeout=timeout) as resp:
+            raw = resp.read(max_bytes + 1)
+    except urllib.error.HTTPError as exc:
+        raise ResponseError(f"VPN Gate feed HTTP {exc.code}.") from None
+    except (OSError, http.client.HTTPException) as exc:
+        raise ResponseError(
+            "VPN Gate feed unreachable directly. Retry with --proxy or --csv-file."
+        ) from exc
+    if len(raw) > max_bytes:
+        raise ResponseError("VPN Gate feed exceeded 16 MiB limit.")
+    return raw.decode("utf-8", errors="replace")
+
+
+def parse_pem_block(block: str) -> Optional[str]:
+    lines = [ln.strip() for ln in block.strip().splitlines() if ln.strip()]
+    if len(lines) < 3:
+        return None
+    if not (lines[0].startswith("-----BEGIN ") and lines[0].endswith("-----")):
+        return None
+    if not (lines[-1].startswith("-----END ") and lines[-1].endswith("-----")):
+        return None
+    if any(not ln.isascii() or not ln.isprintable() for ln in lines):
+        return None
+    return "\n".join(lines)
+
+
+def parse_ovpn_for_mihomo(ovpn_b64: str) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+    """Decode, audit, and extract strictly typed Mihomo `type: openvpn` parameters."""
+    if not ovpn_b64 or len(ovpn_b64) > 700_000:
+        return None, "ovpn_invalid_size"
+    try:
+        raw = base64.b64decode("".join(ovpn_b64.split()), validate=True)
+        if len(raw) > 524_288:
+            return None, "ovpn_invalid_size"
+        text = raw.decode("utf-8")
+        audit = audit_ovpn_text(text)
+    except (ValueError, InputError):
+        return None, "ovpn_malformed"
+
+    if audit["critical_count"] > 0 or audit["warning_count"] > 0:
+        return None, "ovpn_audit_rejected"
+
+    # Re-verify any unsupported finding line is strictly inside MIHOMO_IGNORED_OVPN_OPTIONS.
+    text_lines = text.removeprefix("\ufeff").replace("\r\n", "\n").split("\n")
+    for finding in audit["findings"]:
+        if finding["severity"] != "unsupported":
+            return None, "ovpn_audit_rejected"
+        raw_line = text_lines[finding["line"] - 1].strip(" \t")
+        match = re.match(r"""^([a-zA-Z0-9_-]+)(?:[ \t]|$)""", raw_line)
+        if not match or match.group(1).lower().removeprefix("--") not in MIHOMO_IGNORED_OVPN_OPTIONS:
+            return None, "ovpn_unsupported_directive"
+
+    server: Optional[str] = None
+    port: Optional[int] = None
+    proto = "udp"
+    dev = "tun"
+    cipher: Optional[str] = None
+    auth: Optional[str] = None
+    key_direction: Optional[str] = None
+    blocks: Dict[str, List[str]] = {}
+    current_block: Optional[str] = None
+
+    for raw_line in text_lines:
+        line = raw_line.strip(" \t")
+        if current_block:
+            if line == f"</{current_block}>":
+                current_block = None
+            else:
+                blocks[current_block].append(raw_line)
+            continue
+        if not line or line.startswith(("#", ";")):
+            continue
+        if line.startswith("<") and line.endswith(">") and not line.startswith("</"):
+            tag = line[1:-1]
+            if tag in ("ca", "cert", "key", "tls-auth", "tls-crypt", "tls-crypt-v2"):
+                current_block = tag
+                blocks[tag] = []
+            continue
+        parts = line.split()
+        if not parts:
+            continue
+        key = parts[0].lower().removeprefix("--")
+        if key == "remote" and len(parts) >= 3 and server is None:
+            cand_host, cand_port = parts[1], parts[2]
+            if not re.fullmatch(r"[A-Za-z0-9._:-]+", cand_host):
+                return None, "ovpn_invalid_remote"
+            try:
+                p_num = int(cand_port)
+            except ValueError:
+                return None, "ovpn_invalid_port"
+            if not 1 <= p_num <= 65535:
+                return None, "ovpn_invalid_port"
+            server, port = cand_host, p_num
+            if len(parts) >= 4:
+                p_hint = parts[3].lower()
+                if p_hint.startswith("tcp"):
+                    proto = "tcp"
+                elif p_hint.startswith("udp"):
+                    proto = "udp"
+        elif key == "proto" and len(parts) >= 2:
+            p_val = parts[1].lower()
+            if p_val.startswith("tcp"):
+                proto = "tcp"
+            elif p_val.startswith("udp"):
+                proto = "udp"
+            else:
+                return None, "ovpn_unsupported_proto"
+        elif key == "dev" and len(parts) >= 2:
+            d_val = parts[1].lower()
+            if d_val.startswith("tun"):
+                dev = "tun"
+            else:
+                return None, "ovpn_unsupported_dev"
+        elif key == "cipher" and len(parts) >= 2:
+            c_val = parts[1].upper()
+            if c_val in MIHOMO_ALLOWED_CIPHERS:
+                cipher = c_val
+        elif key == "auth" and len(parts) >= 2:
+            a_val = parts[1].upper()
+            if a_val in MIHOMO_ALLOWED_AUTHS:
+                auth = a_val
+        elif key == "key-direction" and len(parts) >= 2 and parts[1] in ("0", "1"):
+            key_direction = parts[1]
+
+    if not server or not port or "ca" not in blocks:
+        return None, "ovpn_missing_required_fields"
+
+    parsed_blocks: Dict[str, str] = {}
+    for b_key, b_lines in blocks.items():
+        pem = parse_pem_block("\n".join(b_lines))
+        if not pem:
+            return None, f"ovpn_invalid_{b_key}_pem"
+        parsed_blocks[b_key] = pem
+
+    cfg: Dict[str, Any] = {
+        "server": server,
+        "port": port,
+        "proto": proto,
+        "dev": dev,
+        "ca": parsed_blocks["ca"],
+    }
+    if cipher:
+        cfg["cipher"] = cipher
+    if auth:
+        cfg["auth"] = auth
+    for opt_key in ("cert", "key", "tls-auth", "tls-crypt", "tls-crypt-v2"):
+        if opt_key in parsed_blocks:
+            cfg[opt_key] = parsed_blocks[opt_key]
+    if key_direction and "tls-auth" in parsed_blocks:
+        cfg["key-direction"] = key_direction
+    return cfg, None
+
+
+def screen_vpngate_metadata(
+    meta: Dict[str, Any], *, expected_country: Optional[str] = None, allow_mobile: bool = False
+) -> Tuple[bool, str, bool]:
+    """Screen a candidate IP using HTTPS IPQuery + local rDNS before adding it to a pool."""
+    if meta.get("lookup_error"):
+        return False, "metadata_unavailable", False
+    ptr = (meta.get("reverse") or "").lower().strip(".")
+    isp = (meta.get("isp") or "").lower()
+    org = (meta.get("org") or "").lower()
+    cc = (meta.get("countryCode") or "").upper()
+    if expected_country and cc and cc != expected_country:
+        return False, "country_mismatch", False
+    if any(re.search(pat, ptr) for pat in PUBLIC_RELAY_PATTERNS):
+        return False, "public_relay_ptr", False
+    if meta.get("hosting") is True:
+        return False, "hosting_flag", False
+    if any(re.search(pat, ptr) for pat in DATACENTER_PATTERNS) or any(
+        kw in f"{isp} {org}" for kw in VPNGATE_DC_KEYWORDS
+    ):
+        return False, "datacenter_signal", False
+    if meta.get("proxy") is True:
+        return False, "proxy_flag", False
+    if meta.get("mobile") is True and not allow_mobile:
+        return False, "mobile_network", False
+    if meta.get("hosting") is not False or meta.get("proxy") is not False:
+        return False, "incomplete_risk_flags", False
+    ptr_res = any(re.search(pat, ptr) for pat in RESIDENTIAL_PTR_PATTERNS)
+    return True, "metadata_clean", ptr_res
+
+
+def parse_vpngate_csv_rows(csv_text: str) -> List[Dict[str, str]]:
+    lines = [
+        ln
+        for ln in csv_text.replace("\r\n", "\n").splitlines()
+        if ln.strip() and not ln.startswith("*")
+    ]
+    if not lines:
+        return []
+    if lines[0].startswith("#"):
+        lines[0] = lines[0][1:]
+    reader = csv.DictReader(io.StringIO("\n".join(lines)))
+    return [row for row in reader if isinstance(row, dict) and row.get("IP")]
+
+
+def harvest_vpngate_nodes(
+    csv_text: str,
+    *,
+    countries: List[str],
+    per_country: int = 8,
+    min_speed_mbps: float = 10.0,
+    max_ping_ms: int = 250,
+    proto: str = "any",
+    no_metadata: bool = False,
+    allow_mobile: bool = False,
+    timeout: int = 10,
+) -> Dict[str, Any]:
+    rows = parse_vpngate_csv_rows(csv_text)
+    rejected: Dict[str, int] = {}
+
+    def bump(reason: str) -> None:
+        rejected[reason] = rejected.get(reason, 0) + 1
+
+    grouped: Dict[str, List[Tuple[int, int, Dict[str, str]]]] = {c: [] for c in countries}
+    seen_ips = set()
+
+    for row in rows:
+        cc = (row.get("CountryShort") or "").strip().upper()
+        if cc not in grouped:
+            continue
+        ip_str = (row.get("IP") or "").strip()
+        try:
+            ipaddress.ip_address(ip_str)
+            if not public_ip(ip_str):
+                bump("non_public_ip")
+                continue
+        except ValueError:
+            bump("invalid_ip")
+            continue
+        if ip_str in seen_ips:
+            continue
+        seen_ips.add(ip_str)
+        try:
+            speed_bps = int(float((row.get("Speed") or "0").strip()))
+        except ValueError:
+            speed_bps = 0
+        speed_mbps = speed_bps / 1_000_000.0
+        if speed_mbps < min_speed_mbps:
+            bump("below_min_speed")
+            continue
+        ping_raw = (row.get("Ping") or "").strip()
+        ping_ms: Optional[int] = None
+        if ping_raw and ping_raw != "-":
+            try:
+                ping_ms = int(float(ping_raw))
+            except ValueError:
+                ping_ms = None
+        if ping_ms is not None and ping_ms > max_ping_ms:
+            bump("above_max_ping")
+            continue
+        try:
+            score = int(float((row.get("Score") or "0").strip()))
+        except ValueError:
+            score = 0
+        grouped[cc].append((score, speed_bps, row))
+
+    candidates: List[Dict[str, Any]] = []
+    counts_by_country: Dict[str, int] = {c: 0 for c in countries}
+
+    for cc in countries:
+        grouped[cc].sort(key=lambda item: (item[0], item[1]), reverse=True)
+        for score, speed_bps, row in grouped[cc]:
+            if counts_by_country[cc] >= per_country:
+                break
+            ovpn_cfg, err = parse_ovpn_for_mihomo(row.get("OpenVPN_ConfigData_Base64") or "")
+            if err or ovpn_cfg is None:
+                bump(err or "ovpn_parse_failed")
+                continue
+            if proto != "any" and ovpn_cfg["proto"] != proto:
+                bump("proto_filtered")
+                continue
+
+            ip_str = (row.get("IP") or "").strip()
+            meta: Dict[str, Any] = {}
+            ptr_res = False
+            meta_status = "skipped_no_metadata"
+            if not no_metadata:
+                meta = lookup_ip_metadata(ip_str, timeout=timeout)
+                ok_meta, reason, ptr_res = screen_vpngate_metadata(
+                    meta, expected_country=cc, allow_mobile=allow_mobile
+                )
+                if not ok_meta:
+                    bump(reason)
+                    continue
+                meta_status = reason
+
+            counts_by_country[cc] += 1
+            idx = counts_by_country[cc]
+            speed_mbps = round(speed_bps / 1_000_000.0, 1)
+            ping_raw = (row.get("Ping") or "").strip()
+            ping_val = int(float(ping_raw)) if ping_raw.isdigit() else None
+            node_name = f"{cc}-Home-{idx:02d}-{int(round(speed_mbps))}Mbps"
+
+            candidates.append(
+                {
+                    "name": node_name,
+                    "country": cc,
+                    "ip": ip_str,
+                    "hostname": (row.get("HostName") or "").strip(),
+                    "score": score,
+                    "speed_mbps": speed_mbps,
+                    "ping_ms": ping_val,
+                    "isp": meta.get("isp") or "",
+                    "asn": meta.get("as") or "",
+                    "reverse_dns": meta.get("reverse") or "",
+                    "metadata_status": meta_status,
+                    "ptr_residential_match": ptr_res,
+                    "ovpn_audit": "passed",
+                    "mihomo_openvpn": ovpn_cfg,
+                }
+            )
+
+    return {
+        "ok": bool(candidates),
+        "countries": countries,
+        "total_csv_rows": len(rows),
+        "selected_count": len(candidates),
+        "counts_by_country": counts_by_country,
+        "rejected_summary": rejected,
+        "metadata_checked": not no_metadata,
+        "live_verified": False,
+        "candidates": candidates,
+        "next_step": "Import into Mihomo >= 1.19.34, pin one node in Residential-Pin, and verify with check-ip --strict.",
+    }
+
+
+def redact_harvest_candidates(candidates: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    redacted = []
+    for item in candidates:
+        copy = {k: v for k, v in item.items() if k != "mihomo_openvpn"}
+        cfg = item.get("mihomo_openvpn") or {}
+        copy["mihomo_openvpn"] = {
+            k: ("<REDACTED>" if k in ("key", "tls-auth", "tls-crypt", "tls-crypt-v2") else v)
+            for k, v in cfg.items()
+        }
+        redacted.append(copy)
+    return redacted
+
+
+def format_yaml_multiline(indent: str, key: str, value: str) -> List[str]:
+    out = [f"{indent}{key}: |"]
+    for line in value.splitlines():
+        out.append(f"{indent}  {line}")
+    return out
+
+
+def render_mihomo_subscription(
+    candidates: List[Dict[str, Any]],
+    *,
+    dialer_proxy: Optional[str] = None,
+    full_config: bool = False,
+    mask_keys: bool = False,
+    test_url: str = "https://www.gstatic.com/generate_204",
+    interval: int = 180,
+    failover_interval: int = 120,
+) -> str:
+    if not candidates:
+        raise InputError("No candidate nodes available to build a Mihomo subscription.")
+    if dialer_proxy is not None:
+        if not dialer_proxy.strip() or not dialer_proxy.isprintable() or any(c in dialer_proxy for c in "\r\n"):
+            raise InputError("Invalid --dialer-proxy name.")
+    checked_url(test_url)
+
+    lines: List[str] = [
+        f"# Generated by residential-egress v{VERSION} (Mihomo >= 1.19.34)",
+        "# Volunteer home-broadband candidates screened via ovpn-audit + HTTPS IPQuery/rDNS.",
+        "# Pin one node in Residential-Pin and verify with `egress.py check-ip --strict` before critical sessions.",
+        "",
+    ]
+    if full_config:
+        lines.extend(
+            [
+                "mixed-port: 7890",
+                "allow-lan: false",
+                "mode: rule",
+                "log-level: info",
+                "",
+            ]
+        )
+
+    lines.append("proxies:")
+    by_country: Dict[str, List[str]] = {}
+    all_names: List[str] = []
+
+    for cand in candidates:
+        name = cand["name"]
+        cc = cand["country"]
+        cfg = cand["mihomo_openvpn"]
+        all_names.append(name)
+        by_country.setdefault(cc, []).append(name)
+
+        lines.append(f"  - name: {json.dumps(name, ensure_ascii=False)}")
+        lines.append("    type: openvpn")
+        lines.append(f"    server: {json.dumps(cfg['server'])}")
+        lines.append(f"    port: {int(cfg['port'])}")
+        lines.append(f"    proto: {json.dumps(cfg['proto'])}")
+        lines.append(f"    dev: {json.dumps(cfg.get('dev', 'tun'))}")
+        lines.append("    udp: true")
+        if cfg.get("cipher"):
+            lines.append(f"    cipher: {json.dumps(cfg['cipher'])}")
+        if cfg.get("auth"):
+            lines.append(f"    auth: {json.dumps(cfg['auth'])}")
+        if dialer_proxy:
+            lines.append(f"    dialer-proxy: {json.dumps(dialer_proxy, ensure_ascii=False)}")
+        for pem_key in ("ca", "cert", "key", "tls-auth", "tls-crypt", "tls-crypt-v2"):
+            if cfg.get(pem_key):
+                val = "<REDACTED>" if (mask_keys and pem_key != "ca") else cfg[pem_key]
+                lines.extend(format_yaml_multiline("    ", pem_key, val))
+        if cfg.get("key-direction") and cfg.get("tls-auth"):
+            lines.append(f"    key-direction: {json.dumps(cfg['key-direction'])}")
+
+    lines.append("")
+    lines.append("proxy-groups:")
+
+    pin_members = ["Residential-Failover", "Residential-Auto"]
+    if len(by_country) > 1:
+        pin_members.extend(f"{cc}-Residential" for cc in by_country)
+    pin_members.extend(all_names)
+
+    lines.append('  - name: "Residential-Pin"')
+    lines.append("    type: select")
+    lines.append("    proxies:")
+    for m in pin_members:
+        lines.append(f"      - {json.dumps(m, ensure_ascii=False)}")
+
+    lines.append('  - name: "Residential-Failover"')
+    lines.append("    type: fallback")
+    lines.append(f"    url: {json.dumps(test_url)}")
+    lines.append(f"    interval: {int(failover_interval)}")
+    lines.append("    proxies:")
+    for m in all_names:
+        lines.append(f"      - {json.dumps(m, ensure_ascii=False)}")
+
+    lines.append('  - name: "Residential-Auto"')
+    lines.append("    type: url-test")
+    lines.append(f"    url: {json.dumps(test_url)}")
+    lines.append(f"    interval: {int(interval)}")
+    lines.append("    tolerance: 80")
+    lines.append("    proxies:")
+    for m in all_names:
+        lines.append(f"      - {json.dumps(m, ensure_ascii=False)}")
+
+    if len(by_country) > 1:
+        for cc, names in by_country.items():
+            lines.append(f'  - name: {json.dumps(f"{cc}-Residential")}')
+            lines.append("    type: url-test")
+            lines.append(f"    url: {json.dumps(test_url)}")
+            lines.append(f"    interval: {int(interval)}")
+            lines.append("    tolerance: 80")
+            lines.append("    proxies:")
+            for m in names:
+                lines.append(f"      - {json.dumps(m, ensure_ascii=False)}")
+
+    if full_config:
+        lines.extend(["", "rules:", "  - MATCH,Residential-Pin"])
+
+    return "\n".join(lines) + "\n"
+
+
+def read_optional_proxy_args(args: argparse.Namespace) -> Tuple[Optional[str], Optional[str]]:
+    if getattr(args, "proxy_stdin", False) and getattr(args, "proxy_user_stdin", False):
+        raise InputError("Use only one stdin reader.")
+    proxy = args.proxy
+    if getattr(args, "proxy_stdin", False):
+        proxy = sys.stdin.read().rstrip("\r\n")
+        if not proxy:
+            raise InputError("Proxy URL from stdin is empty.")
+    proxy_user = None
+    if getattr(args, "proxy_user_stdin", False):
+        proxy_user = sys.stdin.read().rstrip("\r\n")
+        if not proxy:
+            raise InputError("Proxy credentials require a proxy URL.")
+    if not 1 <= args.timeout <= 120:
+        raise InputError("Expected timeout between 1 and 120 seconds.")
+    if args.min_speed_mbps < 0 or args.max_ping_ms < 0:
+        raise InputError("Speed and ping thresholds must be non-negative.")
+    return proxy, proxy_user
+
+
+def cmd_vpngate_harvest(args: argparse.Namespace) -> int:
+    countries = parse_countries_arg(args.countries)
+    if not 1 <= args.per_country <= 50:
+        raise InputError("Use --per-country between 1 and 50.")
+    proxy, proxy_user = read_optional_proxy_args(args)
+    csv_text = fetch_vpngate_csv(
+        feed_url=args.feed_url,
+        csv_file=args.csv_file,
+        proxy=proxy,
+        proxy_user=proxy_user,
+        timeout=args.timeout,
+    )
+    harvested = harvest_vpngate_nodes(
+        csv_text,
+        countries=countries,
+        per_country=args.per_country,
+        min_speed_mbps=args.min_speed_mbps,
+        max_ping_ms=args.max_ping_ms,
+        proto=args.proto,
+        no_metadata=args.no_metadata,
+        allow_mobile=args.allow_mobile,
+        timeout=args.timeout,
+    )
+    if args.out_json:
+        private_write(Path(args.out_json), json.dumps(harvested, indent=2, ensure_ascii=False) + "\n")
+    public_result = {
+        **harvested,
+        "candidates": redact_harvest_candidates(harvested["candidates"]),
+    }
+    if args.out_json:
+        public_result["saved_to"] = args.out_json
+
+    lines = [
+        f"VPN Gate Harvest — {harvested['selected_count']} candidate(s) across {', '.join(countries)} "
+        f"(from {harvested['total_csv_rows']} CSV rows, live_verified=False)"
+    ]
+    for c in public_result["candidates"]:
+        cfg = c["mihomo_openvpn"]
+        ptr_tag = " [broadband PTR]" if c["ptr_residential_match"] else ""
+        lines.append(
+            f"  - {c['name']} | {c['ip']}:{cfg['port']}/{cfg['proto']} | {c['speed_mbps']} Mbps | "
+            f"ISP={c['isp'] or '?'}{ptr_tag}"
+        )
+    if harvested["rejected_summary"]:
+        lines.append(f"  Rejected: {json.dumps(harvested['rejected_summary'], ensure_ascii=False)}")
+    if args.out_json:
+        lines.append(f"  Saved   : {args.out_json} (0600)")
+    print_output(public_result, args.json, lines)
+    return 0 if harvested["ok"] else 3
+
+
+def cmd_vpngate_build_sub(args: argparse.Namespace) -> int:
+    if args.from_json:
+        data = json.loads(Path(args.from_json).read_text(encoding="utf-8"))
+        if not isinstance(data, dict) or not isinstance(data.get("candidates"), list):
+            raise InputError("Invalid harvest JSON file.")
+        harvested = data
+        candidates = data["candidates"]
+    else:
+        countries = parse_countries_arg(args.countries)
+        if not 1 <= args.per_country <= 50:
+            raise InputError("Use --per-country between 1 and 50.")
+        proxy, proxy_user = read_optional_proxy_args(args)
+        csv_text = fetch_vpngate_csv(
+            feed_url=args.feed_url,
+            csv_file=args.csv_file,
+            proxy=proxy,
+            proxy_user=proxy_user,
+            timeout=args.timeout,
+        )
+        harvested = harvest_vpngate_nodes(
+            csv_text,
+            countries=countries,
+            per_country=args.per_country,
+            min_speed_mbps=args.min_speed_mbps,
+            max_ping_ms=args.max_ping_ms,
+            proto=args.proto,
+            no_metadata=args.no_metadata,
+            allow_mobile=args.allow_mobile,
+            timeout=args.timeout,
+        )
+        candidates = harvested["candidates"]
+
+    if not candidates:
+        return fail("No clean residential VPN Gate candidates matched the filters.", args.json, code=3)
+
+    if args.out and not args.dry_run:
+        yaml_text = render_mihomo_subscription(
+            candidates,
+            dialer_proxy=args.dialer_proxy,
+            full_config=args.full_config,
+            mask_keys=False,
+        )
+        private_write(Path(args.out), yaml_text)
+        result = {
+            "ok": True,
+            "saved_to": args.out,
+            "node_count": len(candidates),
+            "counts_by_country": harvested.get("counts_by_country", {}),
+            "dialer_proxy": args.dialer_proxy,
+            "full_config": bool(args.full_config),
+            "groups": ["Residential-Pin", "Residential-Failover", "Residential-Auto"],
+            "live_verified": False,
+        }
+        print_output(
+            result,
+            args.json,
+            [
+                f"Mihomo subscription written privately (0600) to {args.out}",
+                f"  Nodes  : {len(candidates)} ({harvested.get('counts_by_country', {})})",
+                "  Groups : Residential-Pin (select), Residential-Failover (fallback), Residential-Auto (url-test)",
+                "  Next   : Import into Mihomo >= 1.19.34, pin a node, then run `egress.py check-ip --strict`.",
+            ],
+        )
+        return 0
+
+    preview_yaml = render_mihomo_subscription(
+        candidates,
+        dialer_proxy=args.dialer_proxy,
+        full_config=args.full_config,
+        mask_keys=not args.reveal,
+    )
+    result = {
+        "ok": True,
+        "dry_run": bool(args.dry_run),
+        "revealed": bool(args.reveal),
+        "node_count": len(candidates),
+        "counts_by_country": harvested.get("counts_by_country", {}),
+        "dialer_proxy": args.dialer_proxy,
+        "full_config": bool(args.full_config),
+        "live_verified": False,
+        "yaml": preview_yaml,
+    }
+    print_output(result, args.json, [preview_yaml.rstrip()])
+    return 0
+
+
 # ---------------------------------------------------------------------------
 # Argument Parser
 # ---------------------------------------------------------------------------
@@ -1883,7 +2639,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     # vpngate
     p_vg = sub.add_parser(
-        "vpngate", help="Asset-triage helper for erick-hj010/vpngate-auto-sub (vpngate-home)."
+        "vpngate", help="VPN Gate asset triage, residential harvesting, and Mihomo subscription builder."
     )
     vg_sub = p_vg.add_subparsers(dest="vg_cmd", required=True)
     p_vg_dec = vg_sub.add_parser(
@@ -1903,6 +2659,68 @@ def build_parser() -> argparse.ArgumentParser:
     p_vg_dec.add_argument("--has-cloudflare", action="store_true", help="User has a free Cloudflare account.")
     p_vg_dec.add_argument("--json", action="store_true", help="Output structured JSON.")
     p_vg_dec.set_defaults(func=cmd_vpngate_decide)
+
+    def add_vpngate_source_args(sp: argparse.ArgumentParser) -> None:
+        sp.add_argument(
+            "--countries",
+            default="JP",
+            help="Comma-separated two-letter ISO country codes (default: JP, e.g. JP,KR).",
+        )
+        sp.add_argument("--per-country", type=int, default=8, help="Max clean candidates per country (default: 8).")
+        sp.add_argument(
+            "--min-speed-mbps", type=float, default=10.0, help="Minimum reported speed in Mbps (default: 10.0)."
+        )
+        sp.add_argument("--max-ping-ms", type=int, default=250, help="Maximum reported ping in ms (default: 250).")
+        sp.add_argument(
+            "--proto",
+            choices=["any", "tcp", "udp"],
+            default="any",
+            help="Filter OpenVPN transport protocol (use tcp when chaining over TCP-only airports).",
+        )
+        sp.add_argument("--csv-file", help="Read a local VPN Gate CSV file instead of fetching live.")
+        sp.add_argument("--feed-url", default=VPNGATE_FEED_URL, help="HTTPS VPN Gate CSV feed or mirror URL.")
+        p_grp = sp.add_mutually_exclusive_group()
+        p_grp.add_argument("--proxy", help="Proxy URL for fetching the VPN Gate feed.")
+        p_grp.add_argument("--proxy-stdin", action="store_true", help="Read feed proxy URL from stdin.")
+        sp.add_argument("--proxy-user-stdin", action="store_true", help="Read feed proxy user:pass from stdin.")
+        sp.add_argument(
+            "--no-metadata",
+            action="store_true",
+            help="Skip HTTPS IPQuery/rDNS datacenter filtering (offline CSV/ovpn-audit testing only).",
+        )
+        sp.add_argument("--allow-mobile", action="store_true", help="Allow mobile carrier IPs in candidate pool.")
+        sp.add_argument("--timeout", type=int, default=15, help="Network timeout in seconds (default: 15).")
+
+    p_vg_harv = vg_sub.add_parser(
+        "harvest",
+        help="Fetch VPN Gate CSV, audit .ovpn payloads, and screen out datacenter/public-relay IPs.",
+    )
+    add_vpngate_source_args(p_vg_harv)
+    p_vg_harv.add_argument("--out-json", help="Save full audited candidates privately (0600) for build-sub.")
+    p_vg_harv.add_argument("--json", action="store_true", help="Output structured JSON.")
+    p_vg_harv.set_defaults(func=cmd_vpngate_harvest)
+
+    p_vg_sub = vg_sub.add_parser(
+        "build-sub",
+        help="Generate a Mihomo >= 1.19.34 subscription with url-test/fallback failover and optional dialer-proxy.",
+    )
+    p_vg_sub.add_argument("--from-json", help="Build offline from a `vpngate harvest --out-json` file.")
+    add_vpngate_source_args(p_vg_sub)
+    p_vg_sub.add_argument(
+        "--dialer-proxy",
+        help="Chain every VPN Gate node through an existing airport proxy/group name (Mode 1 merge).",
+    )
+    p_vg_sub.add_argument(
+        "--full-config",
+        action="store_true",
+        help="Include minimal mixed-port/mode/rules wrapper for standalone Mihomo use.",
+    )
+    sub_out = p_vg_sub.add_mutually_exclusive_group()
+    sub_out.add_argument("--out", help="Write live Mihomo subscription privately (0600) to a new path.")
+    sub_out.add_argument("--reveal", action="store_true", help="Print unmasked inline private keys to stdout.")
+    p_vg_sub.add_argument("--dry-run", action="store_true", help="Preview masked YAML without writing files.")
+    p_vg_sub.add_argument("--json", action="store_true", help="Output structured JSON.")
+    p_vg_sub.set_defaults(func=cmd_vpngate_build_sub)
 
     return parser
 

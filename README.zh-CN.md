@@ -57,6 +57,7 @@ python3 "$HOME/.agents/skills/residential-egress/scripts/egress.py" --version
 装完后直接告诉 Agent 你手里有哪些资源、想要哪国出口。它会先查供给或离线预演，全程不把 Token 塞进命令参数，有缺失证据直接明说而不硬猜。
 
 - *「先免登录查一下 URnetwork 美国实时供给，离线预演一个固定节点创建请求；确认创建后用 `--urnetwork-client-id` 在内存里按 `--expect-country US --strict` 核验，再把 Clash 配置私密导出到 `~/us-egress.yaml`。」*
+- *「帮我抓日本 8 个、韩国 8 个非机房 VPN Gate 节点（每个 `.ovpn` 先过白名单审计），生成带自动测活和掉线无缝切换的 Mihomo 订阅，并链到我现有的 `Airport` 分组导出到 `~/jp-kr-home.yaml`。」*
 - *「我有一台香港 1核1G 的 Linux 小机，按 `vpngate-auto-sub` 选部署形态，再用 `http://127.0.0.1:7890` 核验日本出口。」*
 - *「先帮我审计 `candidate.ovpn` 并生成一份 `0600` 待复核副本，再隔段时间用 `--expect-ip` 检查出口有没有漂移。」*
 
@@ -66,7 +67,7 @@ python3 "$HOME/.agents/skills/residential-egress/scripts/egress.py" --version
 | --- | --- | --- |
 | **URnetwork Operator API**（`api.bringyour.com`） | 固定单条美国或欧洲住宅 HTTPS 出口，支持通过 `--urnetwork-client-id` 直接在内存核验并私密导出 `0600` 配置。实测美国在线节点约 20,300 个。 | 创建前先用 `urnetwork list` 查看账户实际计划与现有槽位。免费档通常限 1 个活跃 HTTPS 代理（SOCKS5、WireGuard、`unique_exit` 属 Pro）。日本目前仅约 2 到 3 个在线节点。 |
 | **URnetwork MCPv2**（`mcp.bringyour.com`） | 支持 MCP 的 Agent 浏览器 OAuth 登录，调用 `providerLocations` 与 `fetch` 按地区拉取公开网页。 | `fetch` 在 URnetwork 服务端执行，服务端可见请求地址、页面正文与 Cookie。需单独启用根目录 [`.mcp.json`](.mcp.json)。 |
-| **VPN Gate + [`vpngate-auto-sub`](https://github.com/erick-hj010/vpngate-auto-sub)** | 搭建自动保鲜换班的日本（或指定国家）Mihomo 家宽池，按现有资源选 4 种形态（机场合并、境外小机网关、海外直连、Cloudflare Worker 前置）。 | 志愿节点随时离线；国内直连 OpenVPN 会被干扰；实际运行内核必须 **Mihomo >= 1.19.34**；境内持有境外 VPS 应传 `--has-vps`，不要传 `--overseas`。 |
+| **VPN Gate（内置 `vpngate harvest` / `build-sub` + [`vpngate-auto-sub`](https://github.com/erick-hj010/vpngate-auto-sub)）** | 一键抓取日本/韩国等多国非机房家宽候选池（逐个过 `.ovpn` 白名单审计 + HTTPS IPQuery/rDNS 过滤），直接生成带 `url-test` 自动测活、`fallback` 掉线无缝切换和 `--dialer-proxy` 机场合并的 Mihomo `0600` 订阅；也可联动上游做 VPS / Cloudflare Worker 自动保鲜。 | 志愿节点随时离线；国内直连 OpenVPN 或 `vpngate.net` 可能被干扰（抓清单支持传 `--proxy` / `--proxy-stdin`）；实际运行内核必须 **Mihomo >= 1.19.34**；境内持有境外 VPS 应传 `--has-vps`，不要传 `--overseas`。 |
 
 不用登录就能先看目标国家有没有货：
 
@@ -109,6 +110,10 @@ curl -q -K "$HOME/egress.curlrc"
 
 # 审计下载的 .ovpn 文件（或加 `- --base64` 直接解 VPN Gate 字段）
 $CLI ovpn-audit candidate.ovpn --sanitize-out "$HOME/filtered.ovpn" --json
+
+# 抓取日韩非机房 VPN Gate 候选池（内置 ovpn-audit + HTTPS IPQuery/rDNS 过滤）并生成 Mihomo 0600 自动切换订阅
+$CLI vpngate harvest --countries JP,KR --per-country 8 --proxy http://127.0.0.1:7890 --out-json "$HOME/vpngate-pool.json" --json
+$CLI vpngate build-sub --from-json "$HOME/vpngate-pool.json" --dialer-proxy "Airport" --out "$HOME/vpngate-jp-kr.yaml" --json
 ```
 
 </details>

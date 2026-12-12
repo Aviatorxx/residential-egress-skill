@@ -2,6 +2,14 @@
 
 All notable changes to `residential-egress-skill` are documented here.
 
+## [2.1.0] — 2026-12-12
+
+### Added
+
+- **Native VPN Gate residential harvesting (`vpngate harvest`)**: parses VPN Gate CSV feeds (direct HTTPS, proxied via `--proxy` / `--proxy-stdin`, or offline via `--csv-file`), filters multi-country pools (e.g. `--countries JP,KR --per-country 8`), runs `ovpn-audit` on every Base64 payload to drop RCE/warning/unknown directives, and screens out datacenter/hosting/public-relay IPs via HTTPS `api.ipquery.io` + local rDNS (including expanded Korean residential broadband PTR patterns).
+- **Native Mihomo `>= 1.19.34` auto-failover subscription builder (`vpngate build-sub`)**: emits safe `type: openvpn` YAML with `Residential-Pin` (`select`), `Residential-Failover` (`fallback`), `Residential-Auto` (`url-test`), per-country groups, optional `--dialer-proxy` airport chaining, `--full-config`, `--dry-run` masked preview, and private `0600` output via `--out`.
+- Offline regression tests covering CSV parsing, malicious `.ovpn` rejection, datacenter/public-relay filtering, multi-country `JP,KR` harvesting, Mihomo failover YAML generation, key masking, and loopback proxied CSV fetching.
+
 ## [2.0.0] — 2026-12-12
 
 ### Breaking changes

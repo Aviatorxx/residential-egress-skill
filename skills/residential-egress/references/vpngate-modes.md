@@ -1,13 +1,32 @@
-# VPN Gate Deployment Modes (`erick-hj010/vpngate-auto-sub`)
+# VPN Gate Harvesting, Mihomo Subscriptions & Deployment Modes
 
-Prefer the upstream skill (`vpngate-home`) from [`erick-hj010/vpngate-auto-sub`](https://github.com/erick-hj010/vpngate-auto-sub) over reimplementing VPN Gate scrapers from scratch.
+`egress.py` now includes native, security-hardened VPN Gate harvesting and Mihomo `>= 1.19.34` subscription generation (`vpngate harvest` and `vpngate build-sub`), while still triaging automated VPS / Cloudflare Worker deployments with upstream [`erick-hj010/vpngate-auto-sub`](https://github.com/erick-hj010/vpngate-auto-sub) (`vpngate-home`).
+
+## 0. Built-in Safe Harvest & Mihomo Auto-Failover Builder (`v2.1.0`)
+
+Unlike basic scrapers that query plain HTTP `ip-api` or copy raw `.ovpn` blobs verbatim, `egress.py` runs every candidate through `audit_ovpn_text()` (rejecting `script-security`, `up`/`down`, and unknown directives), screens out hosting/datacenter/public-relay IPs via HTTPS `api.ipquery.io` + local rDNS, and writes `0600` Mihomo subscriptions containing:
+
+- **`Residential-Pin` (`select`)**: pin a single candidate before running `check-ip --strict --expect-ip`.
+- **`Residential-Failover` (`fallback`)**: switches seamlessly when a volunteer relay drops.
+- **`Residential-Auto` (`url-test`)**: background health checks and lowest-latency selection (plus per-country `JP-Residential` / `KR-Residential` groups when multiple countries are selected).
+- **Optional `--dialer-proxy NAME`**: injects airport chain routing (Mode 1) onto every `type: openvpn` node.
 
 ```bash
-# Install as an Agent Skill (20+ harnesses)
-npx skills add erick-hj010/vpngate-auto-sub
+# Harvest top 8 JP + 8 KR clean candidates (use --proxy http://127.0.0.1:7890 if vpngate.net is blocked directly)
+python3 "$CLI" vpngate harvest --countries JP,KR --per-country 8 --out-json "$HOME/vpngate-pool.json" --json
 
-# Or clone directly
-git clone https://github.com/erick-hj010/vpngate-auto-sub.git
+# Preview a Mihomo subscription offline (private keys masked)
+python3 "$CLI" vpngate build-sub --from-json "$HOME/vpngate-pool.json" --dialer-proxy "Airport" --dry-run
+
+# Export privately (chmod 0600) for Mihomo >= 1.19.34 / FlClash
+python3 "$CLI" vpngate build-sub --from-json "$HOME/vpngate-pool.json" --dialer-proxy "Airport" --out "$HOME/vpngate-jp-kr.yaml" --json
+```
+
+For automated 30-minute cron VPS gateways or Cloudflare Worker front hops, you can also install upstream `vpngate-home`:
+
+```bash
+# Install upstream companion skill for VPS/Worker automation
+npx skills add erick-hj010/vpngate-auto-sub
 ```
 
 ---

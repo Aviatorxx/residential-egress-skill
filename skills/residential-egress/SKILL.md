@@ -2,12 +2,13 @@
 name: residential-egress
 description: >-
   Inspect residential exit IP stability and network metadata, audit untrusted
-  OpenVPN profiles, manage URnetwork proxies and plan VPN Gate deployments.
-  Use for home broadband proxy checks, 家宽出口核验, .ovpn review or
-  URnetwork client exports to Mihomo, Clash and Shadowrocket.
+  OpenVPN profiles, manage URnetwork proxies, and harvest or build Mihomo
+  auto-failover subscriptions from VPN Gate. Use for home broadband proxy
+  checks, 家宽出口核验, .ovpn review, 日本/韩国家宽订阅 or URnetwork/VPN Gate
+  exports to Mihomo, Clash and Shadowrocket.
 license: MIT
 metadata:
-  version: "2.0.0"
+  version: "2.1.0"
   homepage: https://github.com/Aviatorxx/residential-egress-skill
 ---
 
@@ -26,10 +27,16 @@ issues. A profile review or offline preview does not require login, curl or a VP
   with `--sanitize-out`. Unsupported syntax blocks output. Even a successful scan
   requires review of certificates, routing, DNS and trust before execution.
   Never execute a downloaded profile as part of an audit.
-- **Plan VPN Gate** using `vpngate decide` with confirmed assets only. A remote VPS
-  means `--has-vps`. Use `--overseas` only if the local client can connect directly.
-  Other choices are `--has-airport` and `--has-cloudflare`. With no confirmed asset,
-  report the missing prerequisite. See [deployment checks](references/vpngate-modes.md).
+- **Plan or build VPN Gate pools** using `vpngate decide` with confirmed assets only
+  (`--has-vps`, `--overseas`, `--has-airport`, `--has-cloudflare`; report missing
+  prerequisites if none). To harvest residential candidates and build a Mihomo
+  `>= 1.19.34` subscription with `url-test` / `fallback` failover and optional
+  airport `dialer-proxy` chaining natively, run `vpngate harvest` or
+  `vpngate build-sub` (pass `--proxy` / `--proxy-stdin` if `vpngate.net` is blocked
+  directly, `--dry-run` to preview masked YAML, and `--out NEW_PATH` for a private
+  `0600` file). Every `.ovpn` payload is audited before inclusion and datacenter IPs
+  are screened via HTTPS IPQuery + rDNS. Harvested pools are unverified candidates
+  until checked live with `check-ip --strict`. See [deployment checks](references/vpngate-modes.md).
 - **Manage URnetwork** using the workflow below. For an explicitly requested MCP
   web read, remember the remote fetch service sees URLs, cookies and contents.
 
