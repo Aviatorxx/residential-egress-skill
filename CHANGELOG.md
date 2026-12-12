@@ -15,8 +15,9 @@ All notable changes to `residential-egress-skill` are documented here.
 
 - Explicit IP and country comparisons, strict exit status, structured errors and evidence counts.
 - Private proxy input, direct-to-file export, restricted ledgers and offline create previews.
-- Anonymous supply checks by default, account response validation and explicit VPN Gate asset requirements.
-- Port-free regression tests and CI with mandatory socket integration tests.
+- Anonymous supply checks by default, OpenAPI-aligned `remove-client` (`{}`) and `rotate-exit` (`{"exit": ...}`) validation, expanded consumer broadband PTR patterns (including Zen Internet, Pavlov Media, IIJ, NTT FLET'S), and explicit VPN Gate asset requirements.
+- Host-network HTTPS IPQuery lookup compatibility behind system/corporate proxies without routing through the candidate `--proxy`.
+- Port-free regression tests (52 total) and CI with mandatory socket integration tests.
 
 ## [1.0.0] — 2026-12-11
 

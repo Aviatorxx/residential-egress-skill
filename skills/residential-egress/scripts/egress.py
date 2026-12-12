@@ -100,6 +100,10 @@ RESIDENTIAL_PTR_PATTERNS = [
     r"\.centurylink\.net$",
     r"\.frontiernet\.net$",
     r"\.att\.net$",
+    r"\.pavlovmedia\.net$",
+    r"\.googlefiber\.net$",
+    r"\.optimum\.net$",
+    r"\.charter\.com$",
     r"\.bbtec\.net$",
     r"\.mesh\.ad\.jp$",
     r"\.ocn\.ne\.jp$",
@@ -109,11 +113,25 @@ RESIDENTIAL_PTR_PATTERNS = [
     r"\.plala\.or\.jp$",
     r"\.vectant\.ne\.jp$",
     r"\.ucom\.ne\.jp$",
+    r"\.iij\.ad\.jp$",
+    r"\.iij4u\.or\.jp$",
+    r"\.flets-east\.jp$",
+    r"\.flets-west\.jp$",
+    r"\.eonet\.ne\.jp$",
+    r"\.zaq\.ne\.jp$",
+    r"\.biglobe\.ne\.jp$",
     r"\.btcentralplus\.com$",
     r"\.virginm\.net$",
     r"\.zen\.co\.uk$",
+    r"\.skybroadband\.com$",
+    r"\.plus\.com$",
     r"\.t-ipconnect\.de$",
     r"\.vodafone\.de$",
+    r"\.proxad\.net$",
+    r"\.wanadoo\.fr$",
+    r"\.telus\.net$",
+    r"\.rogers\.com$",
+    r"\.hinet\.net$",
 ]
 
 # Known datacenter / cloud PTR or org signals
@@ -464,7 +482,7 @@ def reverse_dns(ip: str, timeout: int) -> str:
 
 
 def lookup_ip_metadata(ip_str: str, timeout: int = 10) -> Dict[str, Any]:
-    """Query IPQuery directly over TLS. Bind all evidence to the observed public IP."""
+    """Query IPQuery over TLS via host network (never via candidate --proxy)."""
     if not public_ip(ip_str):
         return {"lookup_error": "Non-public address"}
     meta = {"source": "ipquery.io"}
@@ -473,7 +491,7 @@ def lookup_ip_metadata(ip_str: str, timeout: int = 10) -> Dict[str, Any]:
             f"https://api.ipquery.io/{ip_str}?format=json",
             headers={"User-Agent": f"residential-egress-cli/{VERSION}"},
         )
-        client = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
+        client = urllib.request.build_opener(NoRedirect())
         with client.open(req, timeout=timeout) as response:
             data = read_object(response, 65536)
         if not isinstance(data.get("ip"), str) or ipaddress.ip_address(data["ip"]) != ipaddress.ip_address(
@@ -1490,7 +1508,8 @@ def cmd_urnetwork_remove(args: argparse.Namespace) -> int:
     if diag:
         return fail("Failed to remove URnetwork client.", as_json=args.json, details=diag)
 
-    if status != 204 and resp.get("removed", resp.get("success")) is not True:
+    # OpenAPI RemoveNetworkClientResult returns HTTP 200 `{}` (no `error`) on success.
+    if status != 204 and resp and resp.get("removed", resp.get("success")) is not True:
         return fail("Removal was not confirmed. Check the current list before retrying.", as_json=args.json)
     result = {"ok": True, "removed_client_id": args.client_id}
     print_output(result, args.json, [f"Removed URnetwork proxy client: {args.client_id}"])
@@ -1509,9 +1528,23 @@ def cmd_urnetwork_rotate(args: argparse.Namespace) -> int:
     if diag:
         return fail("Failed to rotate unique-exit proxy.", as_json=args.json, details=diag)
 
-    if status != 204 and resp.get("rotated", resp.get("success")) is not True:
+    # OpenAPI RotateProxyExitResult returns HTTP 200 `{"exit": {...}}` on success.
+    exit_obj = resp.get("exit") if isinstance(resp.get("exit"), dict) else None
+    if status != 204 and exit_obj is None and resp.get("rotated", resp.get("success")) is not True:
         return fail("Rotation was not confirmed. Check the exit before retrying.", as_json=args.json)
-    result = {"ok": True, "client_id": args.client_id}
+    safe_exit = (
+        {
+            k: v
+            for k, v in exit_obj.items()
+            if k in ("exit_id", "country_code", "region", "city", "state", "replace_mode", "exit_since")
+            and isinstance(v, str)
+        }
+        if exit_obj is not None
+        else None
+    )
+    result: Dict[str, Any] = {"ok": True, "client_id": args.client_id}
+    if safe_exit is not None:
+        result["exit"] = safe_exit
     print_output(result, args.json, [f"Rotated unique-exit proxy {args.client_id} (allow ~20s to settle)."])
     return 0
 

@@ -389,8 +389,13 @@ class ProtocolLifecycle(unittest.TestCase):
                 {"error": {"upgrade_required": True, "message": "demo-key"}},
             ),
             ("GET", "/network/proxies", "demo-key", {"clients": [{"client_id": "id", "proxy_client": PC}]}),
-            ("POST", "/network/proxy/rotate-exit", "demo-key", {"rotated": True}),
-            ("POST", "/network/remove-client", "demo-key", {"removed": True}),
+            (
+                "POST",
+                "/network/proxy/rotate-exit",
+                "demo-key",
+                {"exit": {"exit_id": "exit-2", "country_code": "us", "state": "assigned", "replace_mode": "manual"}},
+            ),
+            ("POST", "/network/remove-client", "demo-key", {}),
         ]
 
         def respond(request, timeout):
@@ -440,10 +445,30 @@ class ProtocolLifecycle(unittest.TestCase):
                 ["list"],
                 ["create", "--country", "US"],
                 ["login", "--code-stdin"],
-                ["remove", "--client-id", "x"],
                 ["rotate", "--client-id", "x"],
             ):
                 self.assertEqual(cli("urnetwork", *cmd, stdin="demo")[0], 1)
+            # OpenAPI RemoveNetworkClientResult returns HTTP 200 `{}` on success.
+            self.assertEqual(cli("urnetwork", "remove", "--client-id", "x")[0], 0)
+        with (
+            patch.dict(os.environ, URNETWORK_API_KEY="demo"),
+            patch.object(egress, "urnetwork_request", return_value=(200, {"unexpected": True})),
+        ):
+            self.assertEqual(cli("urnetwork", "remove", "--client-id", "x")[0], 1)
+
+    def test_real_broadband_ptr_patterns(self):
+        for ptr, cc in (
+            ("82-68-1-1.dsl.in-addr.zen.co.uk", "GB"),
+            ("host-208-1.ilcuoct.champaign.il.us.clients.pavlovmedia.net", "US"),
+            ("p1001-ipngn.tokyo.iij.ad.jp", "JP"),
+        ):
+            res = egress.classify_exit_ip(
+                [IP] * 3,
+                dict(countryCode=cc, isp="Real ISP", hosting=False, proxy=False, mobile=False, reverse=ptr),
+                expected_country=cc,
+            )
+            self.assertEqual(res["verdict"], "RESIDENTIAL_CANDIDATE", ptr)
+            self.assertTrue(res["passes_checks"], ptr)
 
     def test_api_base_and_redirect_rejection(self):
         with (

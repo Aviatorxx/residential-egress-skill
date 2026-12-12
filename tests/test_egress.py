@@ -435,13 +435,23 @@ class TestEndToEndMockServers(unittest.TestCase):
                     return
 
                 if self.path == "/network/proxy/rotate-exit":
-                    self._send(200, {"rotated": True})
+                    self._send(
+                        200,
+                        {
+                            "exit": {
+                                "exit_id": "exit-2",
+                                "country_code": "us",
+                                "state": "assigned",
+                                "replace_mode": "manual",
+                            }
+                        },
+                    )
                     return
 
                 if self.path == "/network/remove-client":
                     cid = data.get("client_id")
                     state["proxies"] = [p for p in state["proxies"] if p["client_id"] != cid]
-                    self._send(200, {"removed": True})
+                    self._send(200, {})
                     return
 
                 self._send(404, {"error": {"message": "unknown"}})

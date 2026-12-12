@@ -12,7 +12,8 @@ can itself select a direct upstream. Check the client's routing policy separatel
   HTTPS `--probe-url` must return a literal address or a JSON object with an
   `ip` string. Literal loopback HTTP is supported for isolated testing.
 - For one unique public address, the CLI contacts [IPQuery](https://ipquery.io/developers/api)
-  directly over HTTPS and looks up reverse DNS using the local resolver.
+  over HTTPS using the host's normal network path (never the candidate `--proxy`)
+  and looks up reverse DNS using the local resolver.
   The service sees the queried IP and the caller's network address. The CLI
   checks response identity, combines VPN, proxy and Tor into one flag, and
   preserves missing values. No automatic fallback to plain HTTP.

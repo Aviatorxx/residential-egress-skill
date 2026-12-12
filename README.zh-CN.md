@@ -1,81 +1,138 @@
-<h1 align="center"><img src="docs/assets/cover.webp" width="1180" alt="Residential Egress 家宽出口核验"></h1>
+<h1 align="center"><img src="docs/assets/cover.webp" width="1180" alt="residential-egress 住宅家宽出口核验技能包"></h1>
 
-[English](README.md) · [Agent 操作说明](skills/residential-egress/SKILL.md) · [安全边界](SECURITY.md) · [更新记录](CHANGELOG.md)
+<p align="center"><strong>找一条家宽出口，拿齐证据再放行。</strong></p>
 
-# Residential Egress 2.0
+<p align="center">面向 AI Agent 的标准 Skill 和零依赖 Python 3.9+ CLI，整合 URnetwork 与 VPN Gate。三次完整探测验证出口稳定性，通过 HTTPS 查询 IPQuery 归属与本地反向 DNS，按白名单审计第三方 OpenVPN 配置，并支持不露明文的私密配置导出。</p>
 
-核验当前出口是否稳定，查看网络归属和风险标记，在导入前检查 OpenVPN 配置。也可通过 Agent 或命令行管理 URnetwork 托管代理、选择 VPN Gate 部署方式。
+<p align="center">
+  <a href="README.md">English</a> · <strong>简体中文</strong> · <a href="#快速开始">快速开始</a> · <a href="#真实过检样例">过检样例</a> · <a href="#选哪条路">选哪条路</a> · <a href="#20-核心改进">2.0 改进</a> · <a href="#使用边界">使用边界</a>
+</p>
 
-**三次探测只成功一次，结果会显示 1/3，稳定性为否。** 即使所有检查都通过，最高结论也只是“住宅网络候选”。工具无法证明实际用户身份、IP 信誉或未来的稳定性。
+## 快速开始
 
-## 从当前仓库开始
+一行安装进 Claude Code、Codex、Hermes、Muse、Grok Bot、Cursor、Antigravity、OpenClaw 等支持 `SKILL.md` 的 Agent：
 
-适用于 macOS 和 Linux，使用 Python 3.9+ 标准库。实时探测需要 curl。以下三条命令均可离线执行，无需登录。
+```bash
+npx skills add Aviatorxx/residential-egress-skill
+```
 
-```sh
+先跑三条零门槛本地命令做环境体检和离线预演（仅用 Python 3.9+ 标准库，无需账号和 `pip install`；实测探针需要 `curl`）：
+
+```bash
 CLI=skills/residential-egress/scripts/egress.py
 python3 "$CLI" doctor
 python3 "$CLI" urnetwork create --country JP --dry-run --json
 python3 "$CLI" vpngate decide --has-vps --json
 ```
 
-### 安装或升级
+<details>
+<summary>无 Node.js 环境安装或冲突安全升级（Shell 安装器）</summary>
 
-```sh
+```bash
+git clone https://github.com/Aviatorxx/residential-egress-skill.git
+cd residential-egress-skill
 ./install.sh --target agents --dry-run --backup
 ./install.sh --target agents --backup
 python3 "$HOME/.agents/skills/residential-egress/scripts/egress.py" --version
 ```
 
-默认安装会链接当前仓库，请保留仓库路径。若要复制安装，追加 `--copy`。可用 `--target claude,codex` 指定客户端。遇到同名目录时默认停止，`--backup` 会先备份并打印备份位置。`--uninstall` 仅移除指向当前仓库的链接，或归档安装器管理的副本。
+遇到同名目录时默认停止，不会直接覆盖；加 `--backup` 会先归档旧目录并打印备份位置。支持 `--target claude,codex,hermes`、`--copy` 与 `--uninstall`。
 
-也可用 `npx skills add Aviatorxx/residential-egress-skill` 获取 GitHub 默认分支版本。安装后请核对版本号。
+</details>
 
-## 常用场景
+[![egress.py v2.0.0 实测输出：URnetwork 免登录节点数、OpenVPN 白名单审计、IPQuery HTTPS 机房拒收与严格模式家宽候选结果](docs/assets/terminal-demo.webp)](docs/assets/terminal-demo.webp)
 
-| 目标 | 使用方法 |
-| --- | --- |
-| 验证本地代理 | 将下方示例中的端口、国家代码换成实际值。 |
-| 检查已知 IP | `check-ip --ip 地址` 只查归属信息，无法证明稳定性。 |
-| 审计下载的配置 | `ovpn-audit candidate.ovpn --sanitize-out filtered.ovpn --json` 会生成待复核副本。遇到不支持的配置项时不会写出文件。 |
-| 选择 VPN Gate 方案 | [四种部署模式](skills/residential-egress/references/vpngate-modes.md)。有香港 VPS 不代表本机能直连 OpenVPN。 |
-| 管理 URnetwork | 先查询实时供给，再核对账户可用名额。[接口与协议说明](skills/residential-egress/references/urnetwork-api.md) |
-| 使用 MCP 读取网页 | [MCP 配置](.mcp.json) 需单独启用，远程服务可见页面内容和 Cookie。 |
+*`egress.py v2.0.0` 实测输出。左侧：免登录查 URnetwork 各国实时供给，`ovpn-audit` 剥离高危指令并对过滤副本二次复检后写入 `0600` 文件。右侧：IPQuery HTTPS 将 `1.1.1.1` 判为机房拒收，对比通过 `--expect-country GB --strict` 的英国托管住宅候选。*
 
-```sh
-python3 "$CLI" check-ip --proxy http://127.0.0.1:7890 --expect-country JP --strict --json
-python3 "$CLI" urnetwork locations --query Japan --type country --json
+## 真实过检样例
+
+`egress.py` 在本地只核验可实测的稳定性、地区、ISP/ASN 标记与反向 DNS，不替第三方背书 IP 信誉。配合 IPPure 或 Scamalytics 复核后，一条高质量家宽出口的实际表现如下：`AS13037 - Zen Internet Ltd`（`zen.co.uk`，`82.68.0.0 - 82.69.255.255`），原生 IP + 住宅 IP，人机流量比 `human 80.22%`，五家定位库一致归属英国，IPPure 风险系数 **1% 极度纯净**。
+
+<p align="center">
+  <a href="docs/assets/example-ippure-uk.webp"><img src="docs/assets/example-ippure-uk.webp" width="760" alt="真实 IPPure 实测样例：英国 Zen Internet AS13037 原生住宅 IP，IPPure 系数 1% 极度纯净"></a>
+</p>
+
+## 怎么对 Agent 开口
+
+装完后直接告诉 Agent 你手里有哪些资源、想要哪国出口。它会先查供给或离线预演，全程不把 Token 塞进命令参数，有缺失证据直接明说而不硬猜。
+
+- *「先免登录查一下 URnetwork 美国实时供给，离线预演一个固定节点创建请求；确认创建后用 `--urnetwork-client-id` 在内存里按 `--expect-country US --strict` 核验，再把 Clash 配置私密导出到 `~/us-egress.yaml`。」*
+- *「我有一台香港 1核1G 的 Linux 小机，按 `vpngate-auto-sub` 选部署形态，再用 `http://127.0.0.1:7890` 核验日本出口。」*
+- *「先帮我审计 `candidate.ovpn` 并生成一份 `0600` 待复核副本，再隔段时间用 `--expect-ip` 检查出口有没有漂移。」*
+
+## 选哪条路
+
+| 来源 | 适合做什么 | 真实限制 |
+| --- | --- | --- |
+| **URnetwork Operator API**（`api.bringyour.com`） | 固定单条美国或欧洲住宅 HTTPS 出口，支持通过 `--urnetwork-client-id` 直接在内存核验并私密导出 `0600` 配置。实测美国在线节点约 20,300 个。 | 创建前先用 `urnetwork list` 查看账户实际计划与现有槽位。免费档通常限 1 个活跃 HTTPS 代理（SOCKS5、WireGuard、`unique_exit` 属 Pro）。日本目前仅约 2 到 3 个在线节点。 |
+| **URnetwork MCPv2**（`mcp.bringyour.com`） | 支持 MCP 的 Agent 浏览器 OAuth 登录，调用 `providerLocations` 与 `fetch` 按地区拉取公开网页。 | `fetch` 在 URnetwork 服务端执行，服务端可见请求地址、页面正文与 Cookie。需单独启用根目录 [`.mcp.json`](.mcp.json)。 |
+| **VPN Gate + [`vpngate-auto-sub`](https://github.com/erick-hj010/vpngate-auto-sub)** | 搭建自动保鲜换班的日本（或指定国家）Mihomo 家宽池，按现有资源选 4 种形态（机场合并、境外小机网关、海外直连、Cloudflare Worker 前置）。 | 志愿节点随时离线；国内直连 OpenVPN 会被干扰；实际运行内核必须 **Mihomo >= 1.19.34**；境内持有境外 VPS 应传 `--has-vps`，不要传 `--overseas`。 |
+
+不用登录就能先看目标国家有没有货：
+
+```bash
+python3 skills/residential-egress/scripts/egress.py urnetwork locations --query "Japan" --type country --json
 ```
 
-含口令的代理地址通过 `--proxy-stdin` 输入，独立的代理凭据通过 `--proxy-user-stdin` 输入。跨时段复测可加 `--expect-ip 上次的地址`。默认会从本机向 IPQuery 发起 HTTPS 查询，并通过本地解析器查询反向 DNS。只测出口时可加 `--no-metadata`。[判定条件、隐私与退出码](skills/residential-egress/references/ip-verification.md)
+## 2.0 核心改进
 
-核验已有的 URnetwork 托管代理时，可以直接使用代理 ID，无需导出明文地址。
+1. **三次探测必须全部成功。** 要求探测 3 次却只成功 1 次时，会如实报告 `1/3`（`INSUFFICIENT_PROBES`），不再判为稳定；静态 `--ip` 查询返回 `LOOKUP_ONLY`，不计为探测样本。
+2. **克制的候选判定与 `--strict` 门禁。** 最高结论改为 `RESIDENTIAL_CANDIDATE`（`assessment.passes_checks: true`），必须同时满足 3/3 相同公网 IP、国家、ISP、无 hosting/proxy/mobile 风险标记及家宽 PTR 证据；加 `--strict` 未通过全部条件时返回退出码 `3`。支持 `--expect-country` 核对国家和 `--expect-ip` 跨时段抓漂移。
+3. **HTTPS 归属查询与零明文凭据处理。** 默认通过 HTTPS 查询 `api.ipquery.io`（不降级明文 HTTP，可用 `--no-metadata` 关闭）；支持 `--urnetwork-client-id` 在内存直验托管代理、`--proxy-stdin` / `--proxy-user-stdin` 隔离参数、`--dry-run` 离线预演，以及 `urnetwork export --out` 直接生成 `0600` 私密配置文件。
+4. **白名单 OpenVPN 审计与二次复检。** `ovpn-audit` 校验 `<connection>` 与内联证书块，采用客户端指令白名单，遇到不支持语法直接阻止写出，过滤副本同时剔除高危项和警告项并二次审计，且 `review_required` 恒为 `true`。
+5. **对齐实时 OpenAPI 与冲突保护安装。** `urnetwork remove` 和 `rotate` 严格对齐实时 `ur.io/openapi.yml` 响应结构（`{}` 与 `{"exit": ...}`）；新登录保存直接替换旧本机凭据；`install.sh` 升级前强制 `--backup` 备份防误删。
 
-```sh
-python3 "$CLI" check-ip --urnetwork-client-id "$PROXY_ID" --expect-country JP --strict --json
+<details>
+<summary>常用 CLI 命令（v2.0）</summary>
+
+```bash
+CLI="python3 skills/residential-egress/scripts/egress.py"
+
+# 严格模式核验本地 Clash/FlClash 监听端口是否为日本出口
+$CLI check-ip --proxy http://127.0.0.1:7890 --expect-country JP --strict --json
+
+# 通过代理 ID 在内存直接核验已有的 URnetwork 托管代理（不暴露链接和 Token）
+$CLI check-ip --urnetwork-client-id "$PROXY_ID" --expect-country GB --strict --json
+
+# 隔段时间用 --expect-ip 复测是否漂移，并写入私有 0600 JSONL 台账
+$CLI check-ip --proxy http://127.0.0.1:7890 --expect-ip "$PREV_IP" --ledger "$HOME/egress-audit.jsonl" --strict --json
+
+# 标准输入登录、查看槽位、离线预演创建、私密导出 Clash 配置到新文件
+printf '%s' "<AUTH_CODE>" | $CLI urnetwork login --code-stdin --save --json
+$CLI urnetwork list --json
+$CLI urnetwork create --country US --dry-run --json
+$CLI urnetwork export --client-id "$PROXY_ID" --format clash --protocol https --out "$HOME/egress-private.yaml"
+
+# curl 格式导出为配置文件，用 `curl -q -K 文件` 加载
+$CLI urnetwork export --client-id "$PROXY_ID" --format curl --protocol https --out "$HOME/egress.curlrc"
+curl -q -K "$HOME/egress.curlrc"
+
+# 审计下载的 .ovpn 文件（或加 `- --base64` 直接解 VPN Gate 字段）
+$CLI ovpn-audit candidate.ovpn --sanitize-out "$HOME/filtered.ovpn" --json
 ```
 
-### 私密导出
+</details>
 
-```sh
-python3 "$CLI" urnetwork export --client-id "$PROXY_ID" --format clash --out "$HOME/egress-private.yaml"
+<details>
+<summary>从 v1.0 迁移与运行 52 项测试</summary>
+
+- 自动化脚本改读 `assessment.passes_checks`（替代 `suitable_for_registration`），最高结论为 `RESIDENTIAL_CANDIDATE`（`--strict` 未过检返回退出码 `3`）。
+- `ovpn-audit` 改读 `no_flagged_options`、`unsupported_count` 和 `review_required`（替代 `safe_as_is`）。
+- `urnetwork export --format curl` 现生成供 `curl -q -K FILE` 读取的配置文件，而非整条 Shell 命令。
+- 已有的本机凭据文件和审计台账必须为当前用户独占的 `0600` 普通文件。
+
+```bash
+REQUIRE_LOOPBACK_TESTS=1 python3 -m unittest discover -s tests -v
 ```
 
-导出文件包含真实凭据，路径必须是新文件。省略 `--out` 时默认只显示脱敏预览。选择 `--format curl` 后，用 `curl -q -K 文件路径` 加载生成的配置。
+测试完全离线，共 52 项用例（含两项本地回环 HTTP/代理端到端集成测试，GitHub Actions 已配置在 Python 3.9 / 3.12 / 3.14 自动运行）。
 
-## 从 1.0 迁移
+</details>
 
-- 自动化脚本改读 `assessment.passes_checks`，最高结论为 `RESIDENTIAL_CANDIDATE`。开启 `--strict` 后，有结果但未通过全部条件时返回退出码 3。
-- OpenVPN 审计改读 `no_flagged_options`、`unsupported_count` 和 `review_required`。过滤副本同时移除警告项和高危项，证书、路由和 DNS 仍需复核。
-- 核对历史凭据与审计日志的权限。其他用户可读写的文件会被拒绝。保存新登录会替换本机的旧凭据。
-- [终端截图](docs/assets/terminal-demo.webp) 和 [IPPure 示例](docs/assets/example-ippure-uk.webp) 为 V1 历史记录。V2 输出以上述字段为准。
+## 使用边界
 
-## 开发验证
+志愿者家庭宽带通常在 1 到 5 Mbps 左右且随时可能离线。`egress.py` 无法证明真实用户归属、第三方欺诈分或未来稳定性；关键注册前建议跨时段用 `--expect-ip` 复测，并结合 IPPure / Scamalytics 核验信誉。
 
-```sh
-python3 -m unittest discover -s tests -v
-```
+URnetwork 托管代理和 MCP `fetch` 在其服务端终结连接，志愿节点也由陌生人运行。访问目标一律使用 `https://`，不要经公共家宽池处理网银、支付或主密码，并遵守各上游服务条款与额度。详见 [SECURITY.md](SECURITY.md) 与 [判定与退出码说明](skills/residential-egress/references/ip-verification.md)。
 
-测试使用模拟响应、隔离目录和两个本地回环服务。禁止监听端口时可运行其余测试，CI 要求两项回环测试也通过。
-
-[MIT 许可证](LICENSE)
+[MIT 许可证](LICENSE) · [更新记录](CHANGELOG.md) · [安全边界](SECURITY.md) · [Agent 指令](skills/residential-egress/SKILL.md) · 上游项目：[URnetwork](https://ur.io) · [vpngate-auto-sub](https://github.com/erick-hj010/vpngate-auto-sub) · [VPN Gate](https://www.vpngate.net/)
