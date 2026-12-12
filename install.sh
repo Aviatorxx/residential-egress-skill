@@ -13,6 +13,7 @@ MODE="symlink"
 DRY_RUN=0
 UNINSTALL=0
 TARGETS=""
+BACKUP=0
 
 usage() {
   cat <<'EOF'
@@ -24,7 +25,8 @@ Options:
   --target LIST   Comma-separated targets:
                   agents,claude,codex,hermes,grok,antigravity,cursor,openclaw
   --copy          Copy files instead of creating symlinks
-  --uninstall     Remove installed skill from detected/selected targets
+  --backup        Move a conflicting installation to a unique backup before replacing it
+  --uninstall     Remove matching symlinks or archive managed copies
   --dry-run       Show planned actions without modifying files
   -h, --help      Show this help message
 
@@ -39,9 +41,14 @@ EOF
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --target)
-      TARGETS="${2:-}"
+      if [[ ! "${2:-}" =~ ^[a-z]+(,[a-z]+)*$ ]]; then
+        echo "Expected a comma-separated target list." >&2
+        exit 2
+      fi
+      TARGETS="$2"
       shift 2
       ;;
+    --backup) BACKUP=1; shift ;;
     --copy)
       MODE="copy"
       shift
@@ -116,46 +123,69 @@ else
   fi
 fi
 
-chmod +x "${SKILL_SRC}/scripts/egress.py" 2>/dev/null || true
-
-count=0
+# Validate all destinations before touching the first one.
 for name in "${SELECTED[@]}"; do
-  dest_root="$(target_dir_for "${name}")"
-  dest="${dest_root}/${SKILL_NAME}"
-
-  if [[ "${UNINSTALL}" -eq 1 ]]; then
-    if [[ -L "${dest}" || -d "${dest}" ]]; then
-      if [[ "${DRY_RUN}" -eq 1 ]]; then
-        echo "[dry-run] remove ${dest}"
-      else
-        rm -rf "${dest}"
-        echo "Removed ${name}: ${dest}"
+  root="$(target_dir_for "$name")"
+  dest="$root/$SKILL_NAME"
+  if [[ -L "$dest" && "$(readlink "$dest")" == "$SKILL_SRC" ]]; then
+    continue
+  fi
+  if [[ -e "$dest" || -L "$dest" ]]; then
+    if [[ "$UNINSTALL" == 1 ]]; then
+      if [[ -L "$dest" || ! -f "$dest/.residential-egress-copy" ]]; then
+        echo "Refusing to uninstall an unmanaged target: $dest" >&2
+        exit 1
       fi
-      count=$((count + 1))
+    elif [[ "$BACKUP" != 1 ]]; then
+      echo "Existing target: $dest. Use --backup to preserve it during upgrade." >&2
+      exit 1
+    fi
+  fi
+done
+
+archive_target() {
+  local folder
+  folder="$(mktemp -d "$root/.egress-backup.XXXXXXXX")"
+  mv "$dest" "$folder/$SKILL_NAME"
+  echo "Preserved previous installation in $folder/$SKILL_NAME"
+}
+
+for name in "${SELECTED[@]}"; do
+  root="$(target_dir_for "$name")"
+  dest="$root/$SKILL_NAME"
+  ours=0
+  if [[ -L "$dest" && "$(readlink "$dest")" == "$SKILL_SRC" ]]; then
+    ours=1
+  fi
+  if [[ "$UNINSTALL" == 1 ]]; then
+    if [[ ! -L "$dest" && ! -e "$dest" ]]; then continue; fi
+    if [[ "$DRY_RUN" == 1 ]]; then
+      echo "[dry-run] uninstall $dest"
+    elif [[ "$ours" == 1 ]]; then
+      unlink "$dest"
+    else
+      archive_target
     fi
     continue
   fi
-
-  if [[ "${DRY_RUN}" -eq 1 ]]; then
-    echo "[dry-run] ${MODE} ${SKILL_SRC} -> ${dest}"
-  else
-    mkdir -p "${dest_root}"
-    rm -rf "${dest}"
-    if [[ "${MODE}" == "copy" ]]; then
-      cp -R "${SKILL_SRC}" "${dest}"
-      chmod +x "${dest}/scripts/egress.py" 2>/dev/null || true
-    else
-      ln -s "${SKILL_SRC}" "${dest}"
-    fi
-    echo "Installed (${MODE}) ${name}: ${dest}"
+  if [[ "$ours" == 1 && "$MODE" == symlink ]]; then
+    echo "Already linked: $dest"
+    continue
   fi
-  count=$((count + 1))
+  if [[ "$DRY_RUN" == 1 ]]; then
+    echo "[dry-run] $MODE $SKILL_SRC -> $dest (backup conflicts)"
+    continue
+  fi
+  mkdir -p "$root"
+  stage="$(mktemp -d "$root/.egress-stage.XXXXXXXX")"
+  if [[ "$MODE" == copy ]]; then
+    cp -R "$SKILL_SRC" "$stage/$SKILL_NAME"
+    touch "$stage/$SKILL_NAME/.residential-egress-copy"
+  else
+    ln -s "$SKILL_SRC" "$stage/$SKILL_NAME"
+  fi
+  if [[ -L "$dest" || -e "$dest" ]]; then archive_target; fi
+  mv "$stage/$SKILL_NAME" "$dest"
+  rmdir "$stage"
+  echo "Installed ($MODE) $name: $dest"
 done
-
-echo ""
-if [[ "${UNINSTALL}" -eq 1 ]]; then
-  echo "Done. Removed ${SKILL_NAME} from ${count} target(s)."
-else
-  echo "Done. Installed ${SKILL_NAME} to ${count} target(s)."
-  echo "Verify CLI: python3 \"${SKILL_SRC}/scripts/egress.py\" doctor"
-fi

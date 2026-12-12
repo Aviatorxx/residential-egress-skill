@@ -1,85 +1,56 @@
-# Exit IP Quality Verification Rubric & Audit Ledger
+# Exit checks in v2
 
-Always verify a residential exit **before** using it for geo-sensitive or anti-detection tasks, and re-verify before each subsequent session.
+An address and an observed route answer different questions. `--ip` skips all
+probes. `--repeat` defaults to 3 and accepts 1–30. Each live attempt uses curl
+with an explicit proxy or direct route, ignoring curlrc, ambient proxy selection
+and NO_PROXY. A VPN or system tunnel can still affect the route. A local proxy
+can itself select a direct upstream. Check the client's routing policy separately.
 
----
+## What leaves the machine
 
-## 1. Automated Verification Command
+- Live checks contact `https://api.ipify.org?format=json` by default. A custom
+  HTTPS `--probe-url` must return a literal address or a JSON object with an
+  `ip` string. Literal loopback HTTP is supported for isolated testing.
+- For one unique public address, the CLI contacts [IPQuery](https://ipquery.io/developers/api)
+  directly over HTTPS and looks up reverse DNS using the local resolver.
+  The service sees the queried IP and the caller's network address. The CLI
+  checks response identity, combines VPN, proxy and Tor into one flag, and
+  preserves missing values. No automatic fallback to plain HTTP.
+- `--no-metadata` disables both lookups. It cannot support `--expect-country`.
+  An optional manual lookup link is only a link. The CLI never retrieves a fraud score.
 
-```bash
-python3 scripts/egress.py check-ip \
-  --proxy "https://<AUTH_TOKEN>.<HOST>:<PORT>" \
-  --repeat 3 \
-  --interval 1.5 \
-  --label "us-att-candidate-01" \
-  --ledger "./egress-audit.jsonl" \
-  --json
-```
+## Reading a result
 
-For an IP address you already obtained elsewhere:
+`schema_version: 2`. For diagnostics, `ok` means a valid address was available,
+including one supplied via `--ip`. Always inspect `assessment` and
+`metadata.lookup_error`. In strict mode `ok` also requires `passes_checks`.
 
-```bash
-python3 scripts/egress.py check-ip --ip 203.0.113.42 --json
-```
+| Verdict | Interpretation |
+| --- | --- |
+| `PROBE_FAILED` | No valid reply. Check curl, route and endpoint. |
+| `UNSTABLE_ROTATING` | Multiple IPs. No single lookup represents the run. |
+| `TARGET_MISMATCH` | Observed address or known country differs from the requested value. |
+| `PUBLIC_RELAY_REJECT` / `DATACENTER_REJECT` | Public relay PTR, hosting flag or cloud signal. |
+| `PROXY_FLAGGED` / `MOBILE_NETWORK` | A proxy, VPN, Tor or cellular signal was reported. |
+| `LOOKUP_ONLY` | Supplied address with no live samples. Risk signals may take precedence. |
+| `INSUFFICIENT_PROBES` | Fewer than three identical successes or any failed attempt. |
+| `UNKNOWN_NEEDS_MANUAL_CHECK` | Missing, conflicting or insufficient evidence. |
+| `RESIDENTIAL_CANDIDATE` | All checks below passed. This remains a heuristic. |
 
-### How `check-ip` Protects Credentials & Speed
-- Proxy URLs and `--proxy-user` credentials are piped to `curl --config -` over `stdin` so tokens never appear in process lists (`ps aux`).
-- Exit IP probes run through the proxy (`https://api.ipify.org?format=json`), while IP metadata (`ip-api.com`) runs **directly** from your host with strict `ipaddress.ip_address()` validation — fast and resilient even on 1 Mbps volunteer links.
-- Audit ledger entries strip all proxy URLs and tokens automatically.
+`stable` requires at least three probes, all successful, all identical.
+`passes_checks` additionally requires a public address, a country code,
+ISP or organization, a known consumer PTR suffix, explicitly negative hosting,
+proxy and mobile flags, no conflicting signals and any requested target match.
+PTR patterns are incomplete and can misclassify networks. Missing PTR can
+exclude legitimate home connections. Record that uncertainty.
 
----
+Exit codes for `check-ip` are 0 for success, 1 for operational failure, 2 for
+invalid arguments, and 3 for a result that misses `--strict`. To compare
+sessions, repeat with `--expect-ip ADDRESS` and optionally `--expect-country JP`.
+A single run cannot certify future stability.
 
-## 2. Verdict Reference
-
-| Verdict | `suitable_for_registration` | Meaning & Required Action |
-| --- | --- | --- |
-| `CLEAN_RESIDENTIAL` | `true` | Stable single IP across all probes, `hosting=false`, `proxy=false`, non-datacenter ISP/PTR. Still confirm Scamalytics score ≤ 10. |
-| `RESIDENTIAL_PROXY_FLAGGED` | `false` | Non-hosting residential ISP, but `ip-api` flags `proxy=true` (common on public VPN Gate nodes). Acceptable for browsing/testing; inspect Scamalytics before registration. |
-| `UNSTABLE_ROTATING` | `false` | Exit IP changed between probes. Do **not** use for login/registration — switch to a pinned `client_id` (URnetwork) or fail-closed entry (VPN Gate Mode 2). |
-| `DATACENTER_REJECT` | `false` | `hosting=true` or known cloud ASN/PTR (AWS, GCP, Azure, DO, Vultr, Hetzner, OVH, etc.). Discard immediately. |
-| `PUBLIC_RELAY_REJECT` | `false` | Reverse DNS matches `public-vpn-*` / `*.opengw.net`. Discard for any account work. |
-| `UNKNOWN_NEEDS_MANUAL_CHECK` | `false` | Metadata lookup failed or returned incomplete fields. Inspect manually before trusting. |
-| `PROBE_FAILED` | `false` | Proxy timed out, refused TLS, or failed authentication. Check credentials and `tls: true/false` match. |
-
----
-
-## 3. Reverse DNS (PTR) Signals
-
-Consumer residential broadband lines often expose recognizable PTR patterns (strong supporting signal, though absence of PTR does not automatically disqualify an ISP):
-
-- **US:** `*.sbcglobal.net` (AT&T), `c-*.hsd1.*.comcast.net` (Comcast/Xfinity), `*.res.spectrum.com` (Spectrum), `*.fios.verizon.net` (Verizon FiOS), `*.cox.net`, `*.centurylink.net`
-- **JP:** `*.bbtec.net` (SoftBank BB), `*.mesh.ad.jp` (BIGLOBE), `*.ocn.ne.jp` (NTT OCN), `*.home.ne.jp` (J:COM), `*.dion.ne.jp` (KDDI au), `*.so-net.ne.jp`, `*.plala.or.jp`
-- **UK / DE:** `*.btcentralplus.com`, `*.virginm.net`, `*.zen.co.uk` (Zen Internet), `*.t-ipconnect.de`
-
----
-
-## 4. Manual Fraud-Score & Stability Check
-
-1. Open `manual_checks.scamalytics_url` (`https://scamalytics.com/ip/<IP>`) or check **IPPure** (`ippure.com`):
-   - Target **Fraud Score ≤ 10** / **IPPure risk ≤ 15%** (e.g., `AS13037 Zen Internet Ltd`, native + residential tags, all geo DBs matching, `1%` ultra-clean).
-   - Reject if listed on Spamhaus, FireHOL, or high-abuse proxy feeds.
-2. **10-Minute Stability Recheck (for pinned sessions):**
-   Re-run `check-ip --repeat 2` after 10 minutes. Volunteer nodes can reboot or reassign dynamic PPPoE leases; verify the IP has not drifted before starting a multi-step registration.
-
----
-
-## 5. Audit Ledger Schema (`.jsonl`)
-
-Each line appended by `--ledger` records sanitized, reproducible evidence:
-
-```json
-{
-  "timestamp_utc": "2026-12-11T05:30:00Z",
-  "label": "us-att-candidate-01",
-  "exit_ip": "203.0.113.42",
-  "stable": true,
-  "country_code": "US",
-  "isp": "AT&T Services",
-  "as": "AS7018 AT&T Services, Inc.",
-  "reverse_dns": "107-200-10-42.lightspeed.sntcca.sbcglobal.net",
-  "hosting": false,
-  "proxy": false,
-  "verdict": "CLEAN_RESIDENTIAL",
-  "suitable_for_registration": true
-}
-```
+`--ledger PATH` appends one JSON object per run with timestamp, mode, label,
+IP, probe counts, flags, ISP, ASN, PTR and verdict. Use a private path outside
+the repository and a non-sensitive label. The file contains IP history.
+Existing ledgers must be private regular files owned by the caller with a
+single hard link. Review old v1 ledgers before restricting permissions to 0600.

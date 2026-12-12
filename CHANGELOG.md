@@ -2,6 +2,22 @@
 
 All notable changes to `residential-egress-skill` are documented here.
 
+## [2.0.0] — 2026-12-12
+
+### Breaking changes
+
+- A positive exit result is now `RESIDENTIAL_CANDIDATE`. Replace `suitable_for_registration` with `assessment.passes_checks`. Static addresses cannot establish stability. The minimum is three identical successful observations with zero failures.
+- HTTPS IPQuery replaces the HTTP metadata endpoint. Use `--no-metadata` to disable IP and PTR lookups. Live probes require curl.
+- Profile scans replace `safe_as_is` with `no_flagged_options`. Filtered copies remove warnings and critical directives, require a new path and refuse unsupported syntax.
+- Curl exports are config files for `curl -q -K FILE`. Login replaces stale saved keys. The installer requires `--backup` to replace a conflicting target.
+
+### Added
+
+- Explicit IP and country comparisons, strict exit status, structured errors and evidence counts.
+- Private proxy input, direct-to-file export, restricted ledgers and offline create previews.
+- Anonymous supply checks by default, account response validation and explicit VPN Gate asset requirements.
+- Port-free regression tests and CI with mandatory socket integration tests.
+
 ## [1.0.0] — 2026-12-11
 
 ### Added

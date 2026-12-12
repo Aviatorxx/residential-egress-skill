@@ -4,18 +4,17 @@
 
 - Never commit `urnetwork.json`, `.ovpn` profiles, `egress-audit.jsonl`, API keys (`urn_...`), JWTs, or proxy URLs containing `auth_token` to Git or share them in issues/logs.
 - `egress.py` masks tokens and proxy URLs by default. Pass `--reveal` only when writing directly into your private local client.
-- Credentials saved with `urnetwork login --save` are stored in `~/.config/residential-egress/urnetwork.json` with `0700` directory and `0600` file permissions.
-- `check-ip` passes `--proxy` and `--proxy-user` to `curl --config -` over `stdin` so secrets do not appear in process argument tables (`ps`).
+- Prefer `urnetwork login --code-stdin --save` and `urnetwork export --out NEW_PATH`. New credential directories use 0700 and private files use 0600. A new login replaces local credentials without revoking previous keys on the server.
+- Use `--proxy-stdin` for a private URL or `--proxy-user-stdin` for credentials. Legacy command-line values remain visible in Python process arguments and may persist in shell history.
+- Keep config directories, output parents, binaries and environment variables under your control. A custom `URNETWORK_API_BASE` receives credentials. Only use a trusted endpoint. HTTP loopback is for tests.
+- Live probes contact the selected echo service. Metadata and PTR checks are direct and reveal the queried IP to IPQuery and your resolver. Use `--no-metadata` to disable them. Labels and audit histories are private data.
 
 ## OpenVPN Config Safety
 
-Untrusted `.ovpn` files from public volunteer lists can carry command-execution directives (`script-security`, `up`, `down`, `plugin`, `tls-verify`, etc.).
-
-- Always prefer official `erick-hj010/vpngate-auto-sub` scripts (which strip unsafe directives) or Mihomo's native OpenVPN outbound.
-- Before invoking a local `openvpn` binary on any standalone `.ovpn` file, run:
-  ```bash
-  python3 skills/residential-egress/scripts/egress.py ovpn-audit raw.ovpn --sanitize-out safe.ovpn
-  ```
+Run `ovpn-audit` locally on standalone profiles. It is a limited static scanner.
+It does not authenticate the server, validate PKI, simulate pushed routes, or
+guarantee that a filtered file will connect. Review the exact file before use.
+A copy may retain inline secrets. See the [supported audit workflow](skills/residential-egress/references/vpngate-modes.md).
 
 ## Threat Model & Acceptable Use
 

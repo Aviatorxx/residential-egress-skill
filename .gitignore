@@ -24,3 +24,9 @@ vpngate-*.yaml
 Thumbs.db
 .idea/
 .vscode/
+
+# Private v2 exports and local test outputs
+egress-private.*
+*.jsonl
+.egress-backup.*/
+.egress-stage.*/

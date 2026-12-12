@@ -1,6 +1,7 @@
 # URnetwork Operator API & MCPv2 Reference
 
-Verified against the official OpenAPI specification (`https://ur.io/openapi.yml`) and official skill (`https://github.com/urnetwork/skill`) as of December 2026.
+Consult the [upstream schema](https://ur.io/openapi.yml) for changes. This reference
+describes the CLI contract. Plan limits, prices and availability can change.
 
 - **API Base URL:** `https://api.bringyour.com`
 - **MCPv2 Endpoint:** `https://mcp.bringyour.com` (streamable HTTP, OAuth discovery at `/.well-known/oauth-protected-resource`)
@@ -9,25 +10,20 @@ Verified against the official OpenAPI specification (`https://ur.io/openapi.yml`
 
 ---
 
-## 1. Free Tier vs. UR Pro Matrix
+## 1. Before a change
 
-| Capability | Free Tier | UR Pro ($5/mo or $40/yr) |
-| --- | --- | --- |
-| Daily data allowance | **30 GiB / day** (no credit card) | Higher / paid data packs |
-| Active hosted proxies | **1 active proxy** (legacy accounts may still have older slots) | Up to 20–1,000 (per live plan response) |
-| Proxy creation rate | **~5 new proxies / minute** | **20 / minute** |
-| HTTPS Proxy (`https_proxy_url`) | Included | Included |
-| SOCKS5 (`socks_proxy_url`) | Not issued (empty string, no error) | Included |
-| WireGuard (`enable_wg: true`) | Not issued (`null`, no error) | Included (supports `wg_preshared_key`) |
-| Dedicated unique exit (`unique_exit: true`) | Not available | Included (`auto` / `manual` / `strict`, `exit_class: "residential"`, `/network/proxy/rotate-exit`) |
+Use `urnetwork list` for the current plan and active proxies. The masked view keeps
+numeric and boolean plan fields. Check the provider dashboard for the full plan.
+Do not assume an available slot or support for SOCKS5, WireGuard or unique exits.
+Use `urnetwork create --country JP --dry-run --json` to inspect the request offline.
 
-Always confirm current account plan enforcement from `GET /network/proxies` (`plan` object) and `https://ur.io`.
+For authenticated calls, `--token-env NAME` selects one variable exclusively.
+Otherwise the CLI checks `URNETWORK_API_KEY`, `URNETWORK_JWT`, then the saved file.
+Locations are anonymous by default. Use `--token-env` to opt into authenticated
+discovery. A saved JWT login replaces previously saved API keys locally. It does
+not revoke old keys at the provider. Check for environment overrides after login.
 
----
-
-## 2. Exact Verified Endpoints & Payloads
-
-All endpoints expect `Content-Type: application/json`. Except `/auth/code-login` and `GET /network/provider-locations`, send `Authorization: Bearer <API_KEY_OR_JWT>`.
+## 2. Endpoints and payloads
 
 ### A. Auth Code -> JWT (`POST /auth/code-login`)
 
@@ -135,11 +131,11 @@ Note `keepalive_seconds`: the proxy URL remains valid until the client is remove
 
 - **List proxies:** `GET /network/proxies` -> inspect `clients[]` (each contains `client_id`, `description`, `proxy_client`, `exit`, `pro_features`) and top-level `plan`.
 - **Remove proxy:** `POST /network/remove-client` with `{"client_id": "<CLIENT_ID>"}`.
-- **Rotate unique exit (Pro):** `POST /network/proxy/rotate-exit` with `{"client_id": "<CLIENT_ID>"}` (rate limit: 1/min, 60/day; allow ~20s to settle).
+- **Rotate unique exit (Pro):** `POST /network/proxy/rotate-exit` with `{"client_id": "<CLIENT_ID>"}` when supported by the plan.
 
 ---
 
-## 3. HTTP 200 Error Contract & x402 Safety
+## 3. API errors and payments
 
 `/network/auth-client` reports plan limits as **HTTP 200** containing an `error` object:
 
@@ -153,12 +149,17 @@ Note `keepalive_seconds`: the proxy URL remains valid until the client is remove
 }
 ```
 
-- `upgrade_required: true`: Free plan cap reached (1 active proxy, create rate, or Pro feature). Free a slot via `/network/remove-client` or ask the human to upgrade. **Never retry in a tight loop.**
-- `client_limit_exceeded: true` without `upgrade_required`: Hard 100-client cap. Release unused clients.
-- `no_unique_supply: true`: No available unique exit in that location; pick a broader region.
-- **x402 inline payment (`X-UR-X402: 1`)**: Only use if the user explicitly enabled autonomous spending and configured a ceiling (`URNETWORK_X402_MAX`). Never pay twice for the same 402 or pay above the cap. `data_*` SKUs add bandwidth only — they do not unlock Pro proxy caps.
+Inspect `details.http_status`, `details.api_error` and `details.hint`. Only known
+boolean error flags are retained. A slot or quota limit never authorizes cleanup,
+upgrades or billing. The CLI makes no x402 purchases. If a change times out,
+check server state before attempting any further change.
 
----
+### Exporting privately
+
+Use `urnetwork export --client-id ID --format clash --out NEW_PATH` to write a
+live credential file (0600). Omit `--out` for a masked preview. The curl format
+now produces a configuration file for `curl -q -K FILE`, not a shell command.
+Plain HTTP and SOCKS5 do not add transport encryption to the proxy link.
 
 ## 4. MCPv2 Threat Model Reminder
 

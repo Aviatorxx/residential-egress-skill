@@ -9,7 +9,7 @@ Provides deterministic, machine-readable (--json) helpers for:
   5. VPN Gate (vpngate-auto-sub / vpngate-home) 4-mode asset triage (`vpngate decide`)
 
 Requires Python 3.9+ standard library only. Uses `curl --config -` (stdin) for proxy
-probes so proxy credentials are never exposed in process arguments (`ps`).
+probes. Use --proxy-stdin or --proxy-user-stdin to keep secrets out of Python argv.
 """
 
 from __future__ import annotations
@@ -23,6 +23,9 @@ import os
 import re
 import shutil
 import socket
+import tempfile
+import threading
+import http.client
 import stat
 import subprocess
 import sys
@@ -34,7 +37,7 @@ import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-VERSION = "1.0.0"
+VERSION = "2.0.0"
 URNETWORK_API_BASE = os.environ.get("URNETWORK_API_BASE", "https://api.bringyour.com").rstrip("/")
 DEFAULT_CONFIG_DIR = Path(
     os.environ.get("RESIDENTIAL_EGRESS_CONFIG_DIR", str(Path.home() / ".config" / "residential-egress"))
@@ -44,6 +47,16 @@ MIN_MIHOMO_VERSION = (1, 19, 34)
 
 # Dangerous OpenVPN directives capable of arbitrary command execution or host tampering
 OVPN_CRITICAL_DIRECTIVES = {
+    "config": "Loads an external configuration that was not audited.",
+    "iproute": "Selects an external networking command.",
+    "capath": "References a local trust directory.",
+    "pkcs11-providers": "Loads an external PKCS#11 provider.",
+    "providers": "Loads external cryptographic providers.",
+    "engine": "Selects an external cryptographic engine.",
+    "client-crresponse": "Executes a client challenge handler.",
+    "auth-user-pass": "References credentials or prompts for secrets.",
+    "askpass": "Reads a private key passphrase.",
+    "http-proxy-user-pass": "References local proxy credentials.",
     "script-security": "Allows OpenVPN to execute external binaries/scripts (RCE vector on untrusted configs).",
     "up": "Executes arbitrary command after TUN/TAP device opens.",
     "down": "Executes arbitrary command after TUN/TAP device closes.",
@@ -129,33 +142,88 @@ def utc_now_iso() -> str:
     return dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def mask_secret(value: Optional[str], keep_prefix: int = 4, keep_suffix: int = 4) -> str:
-    if not value:
-        return ""
-    if len(value) <= keep_prefix + keep_suffix + 2:
-        return "***"
-    return f"{value[:keep_prefix]}...{value[-keep_suffix:]}"
+def mask_secret(value: Optional[str]) -> str:
+    return "***" if value else ""
 
 
 def mask_proxy_url(url: Optional[str], auth_token: Optional[str] = None) -> str:
     if not url:
         return ""
-    masked = url
-    if auth_token and auth_token in masked:
-        masked = masked.replace(auth_token, mask_secret(auth_token))
-    parsed = urllib.parse.urlsplit(masked)
-    host = parsed.hostname or ""
-    # URnetwork HTTPS proxies encode auth_token as the leading DNS label (<token>.proxy.host)
-    if host and host.count(".") >= 2:
-        first_label, rest = host.split(".", 1)
-        if len(first_label) >= 16 and not first_label.isdigit() and "..." not in first_label:
-            host = f"{mask_secret(first_label)}.{rest}"
-    netloc = host
-    if parsed.port:
-        netloc = f"{netloc}:{parsed.port}"
-    if parsed.username or parsed.password:
-        netloc = f"***@{netloc}"
-    return urllib.parse.urlunsplit((parsed.scheme, netloc, parsed.path, parsed.query, parsed.fragment))
+    try:
+        parts = urllib.parse.urlsplit(url)
+        host = parts.hostname or ""
+        # Only retain a known public suffix. Even short or numeric labels can be tokens.
+        suffix = ".proxy.bringyour.com" if host.endswith(".proxy.bringyour.com") else ""
+        port = f":{parts.port}" if parts.port else ""
+        return f"{parts.scheme}://***{suffix}{port}"
+    except ValueError:
+        return "***"
+
+
+class ResponseError(ValueError):
+    """An upstream response failed validation."""
+
+
+class InputError(ValueError):
+    """A fixed diagnostic safe for display in JSON and text."""
+
+
+def checked_url(value: str, *, proxy: bool = False, loopback: bool = False):
+    if not value or re.search(r'[\s\x00-\x1f\x7f"\\]', value):
+        raise InputError("Invalid URL characters.")
+    try:
+        parts = urllib.parse.urlsplit(value)
+        host, port = parts.hostname, parts.port
+    except ValueError:
+        raise InputError("Invalid URL or port.") from None
+    if not host or port == 0 or parts.fragment:
+        raise InputError("A valid host and port without a fragment are required.")
+    if proxy:
+        if (
+            parts.scheme not in ("http", "https", "socks5", "socks5h")
+            or parts.path not in ("", "/")
+            or parts.query
+        ):
+            raise InputError("Expected an HTTP(S) or SOCKS5(H) proxy without a path or query.")
+    elif parts.username is not None or not (
+        parts.scheme == "https" or (loopback and parts.scheme == "http" and host in ("127.0.0.1", "::1"))
+    ):
+        raise InputError("Expected an HTTPS endpoint without userinfo.")
+    return parts
+
+
+def private_write(path: Path, data: str, *, replace: bool = False) -> None:
+    """Publish a complete private file. Never follow an existing output symlink."""
+    path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+    if path.is_symlink() or (path.exists() and not path.is_file()):
+        raise InputError("Refusing a symlink or special output file.")
+    fd, tmp = tempfile.mkstemp(dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        if replace:
+            os.replace(tmp, path)
+        else:
+            os.link(tmp, path)  # fail atomically if another writer won
+    finally:
+        Path(tmp).unlink(missing_ok=True)
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+def read_object(response, limit: int = 4_194_304) -> Dict[str, Any]:
+    data = response.read(limit + 1)
+    if len(data) > limit:
+        raise ValueError("Oversized response")
+    value = json.loads(data)
+    if not isinstance(value, dict):
+        raise ValueError("Expected an object")
+    return value
 
 
 def parse_semver(text: str) -> Optional[Tuple[int, int, int]]:
@@ -169,7 +237,11 @@ def print_output(data: Any, as_json: bool, human_lines: Optional[List[str]] = No
     if as_json:
         print(json.dumps(data, indent=2, ensure_ascii=False))
     elif human_lines is not None:
-        print("\n".join(human_lines))
+        print(
+            "\n".join(
+                "".join(c if c.isprintable() or c == "\n" else "?" for c in line) for line in human_lines
+            )
+        )
     else:
         print(json.dumps(data, indent=2, ensure_ascii=False))
 
@@ -192,6 +264,7 @@ def fail(message: str, as_json: bool = False, code: int = 1, details: Optional[D
 # 1. Environment Diagnostics (`doctor`)
 # ---------------------------------------------------------------------------
 
+
 def detect_binary_version(cmd: List[str]) -> Tuple[bool, Optional[str]]:
     exe = shutil.which(cmd[0])
     if not exe:
@@ -199,9 +272,9 @@ def detect_binary_version(cmd: List[str]) -> Tuple[bool, Optional[str]]:
     try:
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=5)
         out = (proc.stdout or proc.stderr or "").strip().splitlines()
-        return True, out[0] if out else "installed"
+        return proc.returncode == 0, out[0] if out else "installed"
     except Exception:
-        return True, "installed"
+        return False, "unusable"
 
 
 def detect_installed_skills() -> Dict[str, List[str]]:
@@ -214,6 +287,7 @@ def detect_installed_skills() -> Dict[str, List[str]]:
         "grok": home / ".grok" / "skills",
         "gemini": home / ".gemini" / "config" / "skills",
         "cursor": home / ".cursor" / "skills",
+        "openclaw": home / ".openclaw" / "skills",
     }
     found: Dict[str, List[str]] = {}
     targets = ("residential-egress", "vpngate-auto-sub", "vpngate-home", "urnetwork")
@@ -228,7 +302,7 @@ def detect_installed_skills() -> Dict[str, List[str]]:
 
 def cmd_doctor(args: argparse.Namespace) -> int:
     py_ok = sys.version_info >= (3, 9)
-    curl_ok, curl_ver = detect_binary_version(["curl", "--version"])
+    curl_ok, curl_ver = detect_binary_version(["curl", "-q", "--version"])
     git_ok, git_ver = detect_binary_version(["git", "--version"])
     npx_ok, npx_ver = detect_binary_version(["npx", "--version"])
     mihomo_ok, mihomo_ver = detect_binary_version(["mihomo", "-v"])
@@ -239,11 +313,9 @@ def cmd_doctor(args: argparse.Namespace) -> int:
 
     env_api_key = bool(os.environ.get("URNETWORK_API_KEY"))
     env_jwt = bool(os.environ.get("URNETWORK_JWT"))
-    creds_exists = DEFAULT_URNETWORK_CREDS.exists()
-    creds_perms_ok = True
-    if creds_exists:
-        mode = stat.S_IMODE(DEFAULT_URNETWORK_CREDS.stat().st_mode)
-        creds_perms_ok = (mode & 0o077) == 0
+    creds_exists = DEFAULT_URNETWORK_CREDS.exists() or DEFAULT_URNETWORK_CREDS.is_symlink()
+    creds_perms_ok = private_credentials_file()
+    token, source = load_urnetwork_token()
 
     installed_skills = detect_installed_skills()
 
@@ -257,7 +329,9 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             f"Mihomo {mihomo_ver} is below 1.19.34 — OpenVPN outbounds for VPN Gate will fail until upgraded."
         )
     if creds_exists and not creds_perms_ok:
-        warnings.append(f"{DEFAULT_URNETWORK_CREDS} permissions are too open; run `chmod 600 {DEFAULT_URNETWORK_CREDS}`.")
+        warnings.append("Ignoring credentials. Check ownership, file type and permissions (0600).")
+    elif creds_exists and not token:
+        warnings.append("Credentials are unreadable or missing a token.")
 
     result = {
         "ok": py_ok and curl_ok,
@@ -281,7 +355,8 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             "creds_file": str(DEFAULT_URNETWORK_CREDS),
             "creds_file_exists": creds_exists,
             "creds_file_perms_ok": creds_perms_ok if creds_exists else None,
-            "ready": env_api_key or env_jwt or creds_exists,
+            "ready": bool(token),
+            "source": source,
         },
         "installed_skills": installed_skills,
         "warnings": warnings,
@@ -304,34 +379,12 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         lines.extend(f"  - {w}" for w in warnings)
 
     print_output(result, args.json, lines)
-    return 0
+    return 0 if result["ok"] else 1
 
 
 # ---------------------------------------------------------------------------
 # 2. Exit IP Verification & Quality Scoring (`check-ip`)
 # ---------------------------------------------------------------------------
-
-def scrub_secrets(text: str, proxy: Optional[str] = None, proxy_user: Optional[str] = None) -> str:
-    """Prevent proxy tokens or userinfo from leaking in curl/urllib error strings."""
-    cleaned = text
-    if proxy:
-        masked = mask_proxy_url(proxy)
-        cleaned = cleaned.replace(proxy, masked)
-        parsed = urllib.parse.urlsplit(proxy)
-        if parsed.username:
-            cleaned = cleaned.replace(parsed.username, "***")
-        if parsed.password:
-            cleaned = cleaned.replace(parsed.password, "***")
-        # URnetwork HTTPS proxy embeds auth_token as the first DNS label (<token>.<host>)
-        if parsed.hostname and "." in parsed.hostname:
-            first_label = parsed.hostname.split(".", 1)[0]
-            if len(first_label) >= 16 and not first_label.isdigit():
-                cleaned = cleaned.replace(first_label, mask_secret(first_label))
-    if proxy_user:
-        raw_user = proxy_user.split(":", 1)[0]
-        if raw_user and len(raw_user) >= 4:
-            cleaned = cleaned.replace(raw_user, mask_secret(raw_user))
-    return cleaned
 
 
 def probe_exit_ip_once(
@@ -340,126 +393,134 @@ def probe_exit_ip_once(
     timeout: int,
     endpoint: str = "https://api.ipify.org?format=json",
 ) -> Tuple[Optional[str], Optional[int], Optional[str]]:
-    """Return (ip_str, latency_ms, error_msg)."""
-    t0 = time.monotonic()
-    curl_bin = shutil.which("curl")
-
-    if curl_bin:
-        # Pass proxy credentials via stdin config (`-K -`) so they never appear in `ps`.
-        cfg_lines = [
-            "silent",
-            "show-error",
-            "fail",
-            f"max-time = {int(timeout)}",
-            f'url = "{endpoint}"',
-        ]
-        if proxy:
-            safe_proxy = proxy.replace("\\", "\\\\").replace('"', '\\"')
-            cfg_lines.append(f'proxy = "{safe_proxy}"')
-        if proxy_user:
-            safe_user = proxy_user.replace("\\", "\\\\").replace('"', '\\"')
-            cfg_lines.append(f'proxy-user = "{safe_user}"')
-        cfg_text = "\n".join(cfg_lines) + "\n"
-
-        try:
-            proc = subprocess.run(
-                [curl_bin, "--config", "-"],
-                input=cfg_text,
-                capture_output=True,
-                text=True,
-                timeout=timeout + 5,
-            )
-        except subprocess.TimeoutExpired:
-            return None, None, f"Timed out after {timeout}s"
-        except Exception as exc:
-            return None, None, scrub_secrets(str(exc), proxy, proxy_user)
-
-        latency_ms = int((time.monotonic() - t0) * 1000)
-        if proc.returncode != 0:
-            err = (proc.stderr or "").strip() or f"curl exited with {proc.returncode}"
-            return None, latency_ms, scrub_secrets(err, proxy, proxy_user)
-
-        body = (proc.stdout or "").strip()
-        try:
-            parsed = json.loads(body)
-            ip_str = str(parsed.get("ip", "")).strip()
-        except json.JSONDecodeError:
-            ip_str = body.strip()
-
-        try:
-            ipaddress.ip_address(ip_str)
-            return ip_str, latency_ms, None
-        except ValueError:
-            return None, latency_ms, f"Unexpected non-IP probe body: {body[:120]}"
-
-    # Fallback: Python stdlib urllib (supports direct & plain HTTP proxies only)
-    if proxy and (proxy.startswith("socks") or proxy.startswith("https://")):
-        return None, None, "curl is required for HTTPS-to-proxy or SOCKS5 probes"
-
-    handlers: List[Any] = []
-    if proxy:
-        proxy_url = proxy
-        if proxy_user and "@" not in proxy:
-            parts = urllib.parse.urlsplit(proxy)
-            proxy_url = urllib.parse.urlunsplit(
-                (parts.scheme, f"{proxy_user}@{parts.netloc}", parts.path, parts.query, parts.fragment)
-            )
-        handlers.append(urllib.request.ProxyHandler({"http": proxy_url, "https": proxy_url}))
-    opener = urllib.request.build_opener(*handlers)
+    """Use an explicit route, never a fallback that could bypass the proxy."""
+    checked_url(endpoint, loopback=True)
+    if proxy is not None:
+        parsed = checked_url(proxy, proxy=True)
+        if parsed.username is not None and proxy_user is not None:
+            raise InputError("Choose one source of proxy authentication.")
+    if proxy_user is not None and (
+        not proxy or ":" not in proxy_user or re.search(r"[\x00-\x1f\x7f]", proxy_user)
+    ):
+        raise InputError("Proxy credentials require a proxy and a single user:password line.")
+    curl = shutil.which("curl")
+    if not curl:
+        return None, None, "curl required"
+    config = ["silent", "fail", "globoff", "max-filesize = 4096", f"max-time = {timeout}"]
+    for key, value in (("url", endpoint), ("proxy", proxy or ""), ("proxy-user", proxy_user)):
+        if value is not None:
+            escaped = value.replace("\\", "\\\\").replace('"', '\\"')
+            config.append(f'{key} = "{escaped}"')
+    # Empty --noproxy overrides NO_PROXY. Empty proxy disables ambient proxy selection.
+    start = time.monotonic()
     try:
-        with opener.open(endpoint, timeout=timeout) as resp:
-            body = resp.read().decode("utf-8", errors="replace").strip()
-        latency_ms = int((time.monotonic() - t0) * 1000)
-        ip_str = str(json.loads(body).get("ip", "")).strip()
-        ipaddress.ip_address(ip_str)
-        return ip_str, latency_ms, None
-    except Exception as exc:
-        return None, None, scrub_secrets(str(exc), proxy, proxy_user)
+        proc = subprocess.run(
+            [curl, "-q", "--noproxy", "", "--config", "-"],
+            input="\n".join(config) + "\n",
+            capture_output=True,
+            text=True,
+            timeout=timeout + 3,
+            env={k: v for k, v in os.environ.items() if not k.startswith("URNETWORK_")},
+        )
+    except subprocess.TimeoutExpired:
+        return None, None, "Probe timed out"
+    except (OSError, UnicodeError):
+        return None, None, "Probe execution failed"
+    elapsed = int((time.monotonic() - start) * 1000)
+    if proc.returncode:
+        # Neither stderr nor arbitrary upstream bodies are safe to log.
+        return None, elapsed, f"curl exit {proc.returncode}"
+    body = proc.stdout.strip()
+    try:
+        if body.startswith("{"):
+            body = json.loads(body).get("ip")
+        if not isinstance(body, str) or "%" in body:
+            raise ValueError
+        return str(ipaddress.ip_address(body.strip())), elapsed, None
+    except (ValueError, RecursionError):
+        return None, elapsed, "Invalid IP echo response"
+
+
+def public_ip(ip: str) -> bool:
+    addr = ipaddress.ip_address(ip)
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped:
+        return False
+    return addr.is_global and not addr.is_multicast and not addr.is_reserved and "%" not in ip
+
+
+def reverse_dns(ip: str, timeout: int) -> str:
+    names = []
+
+    def resolve():
+        try:
+            names.append(socket.gethostbyaddr(ip)[0])
+        except (OSError, UnicodeError):
+            pass
+
+    worker = threading.Thread(target=resolve, daemon=True)
+    worker.start()
+    worker.join(timeout)
+    return names[0] if names else ""
 
 
 def lookup_ip_metadata(ip_str: str, timeout: int = 10) -> Dict[str, Any]:
-    """Query ip-api.com directly (outside proxy) and fall back to local PTR if needed."""
-    ipaddress.ip_address(ip_str)  # strict validation against SSRF/path injection
-    fields = "status,message,country,countryCode,regionName,city,isp,org,as,asname,reverse,mobile,proxy,hosting,query"
-    url = f"http://ip-api.com/json/{urllib.parse.quote(ip_str)}?fields={fields}"
-    meta: Dict[str, Any] = {"source": "ip-api.com"}
+    """Query IPQuery directly over TLS. Bind all evidence to the observed public IP."""
+    if not public_ip(ip_str):
+        return {"lookup_error": "Non-public address"}
+    meta = {"source": "ipquery.io"}
     try:
-        req = urllib.request.Request(url, headers={"User-Agent": f"residential-egress-cli/{VERSION}"})
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            data = json.loads(resp.read().decode("utf-8", errors="replace"))
-        if data.get("status") == "success":
-            meta.update(data)
-        else:
-            meta["lookup_error"] = data.get("message", "ip-api returned failure")
-    except Exception as exc:
-        meta["lookup_error"] = str(exc)
-
-    if not meta.get("reverse"):
-        try:
-            host, _, _ = socket.gethostbyaddr(ip_str)
-            meta["reverse"] = host
-        except Exception:
-            meta.setdefault("reverse", "")
+        req = urllib.request.Request(
+            f"https://api.ipquery.io/{ip_str}?format=json",
+            headers={"User-Agent": f"residential-egress-cli/{VERSION}"},
+        )
+        client = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
+        with client.open(req, timeout=timeout) as response:
+            data = read_object(response, 65536)
+        if not isinstance(data.get("ip"), str) or ipaddress.ip_address(data["ip"]) != ipaddress.ip_address(
+            ip_str
+        ):
+            raise ValueError
+        isp, loc, risk = (data.get(k) for k in ("isp", "location", "risk"))
+        if not all(isinstance(x, dict) for x in (isp, loc, risk)):
+            raise ValueError
+        fields = dict(
+            isp=isp.get("isp"),
+            org=isp.get("org"),
+            country=loc.get("country"),
+            countryCode=loc.get("country_code"),
+            city=loc.get("city"),
+            regionName=loc.get("state"),
+        )
+        fields["as"] = isp.get("asn")
+        meta.update({k: v.strip() for k, v in fields.items() if isinstance(v, str) and v.isprintable()})
+        flags = [risk.get("is_" + k) for k in ("vpn", "proxy", "tor")]
+        meta["proxy"] = (
+            True if any(x is True for x in flags) else False if all(x is False for x in flags) else None
+        )
+        for key, field in (("hosting", "is_datacenter"), ("mobile", "is_mobile")):
+            flag = risk.get(field)
+            meta[key] = flag if isinstance(flag, bool) else None
+        meta["reverse"] = reverse_dns(ip_str, timeout)
+    except urllib.error.HTTPError as exc:
+        meta["lookup_error"] = f"Metadata HTTP {exc.code}"
+    except (ValueError, OSError, http.client.HTTPException, RecursionError):
+        meta["lookup_error"] = "Metadata unavailable or invalid"
     return meta
 
 
 def classify_exit_ip(
     ips: List[str],
     meta: Dict[str, Any],
+    *,
+    attempts: Optional[int] = None,
+    expected_country: Optional[str] = None,
+    expected_ip: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Pure deterministic classifier for exit IP quality & stability."""
+    """Count failures in the denominator. A static lookup is never a stability test."""
     unique_ips = list(dict.fromkeys(ips))
-    stable = len(unique_ips) == 1
+    attempts = len(ips) if attempts is None else attempts
+    stable = attempts >= 3 and attempts == len(ips) and len(unique_ips) == 1
     reasons: List[str] = []
-
-    if not unique_ips:
-        return {
-            "verdict": "PROBE_FAILED",
-            "suitable_for_registration": False,
-            "stable": False,
-            "reasons": ["No successful exit IP probe responses."],
-        }
-
     ptr = (meta.get("reverse") or "").lower().strip(".")
     isp = (meta.get("isp") or "").lower()
     org = (meta.get("org") or "").lower()
@@ -491,98 +552,185 @@ def classify_exit_ip(
     )
     is_res_ptr = any(re.search(pat, ptr) for pat in RESIDENTIAL_PTR_PATTERNS)
 
-    if not stable:
-        reasons.append(f"Exit IP rotated across probes ({len(unique_ips)} distinct IPs: {', '.join(unique_ips)}).")
+    if len(unique_ips) > 1:
+        reasons.append(
+            f"Exit IP rotated across probes ({len(unique_ips)} distinct IPs: {', '.join(unique_ips)})."
+        )
     if is_public_relay:
         reasons.append(f"Reverse DNS `{ptr}` matches known public relay range (high shared-IP risk).")
     if hosting is True:
-        reasons.append("ip-api reports `hosting=true` (datacenter/cloud ASN).")
+        reasons.append("Metadata reports `hosting=true` (datacenter/cloud ASN).")
     elif is_dc_ptr or is_dc_text:
         reasons.append("ISP/Org/PTR matches a known cloud or datacenter provider.")
     if proxy_flag is True:
-        reasons.append("ip-api reports `proxy=true` (known VPN/proxy database hit; demote or verify fraud score).")
+        reasons.append("Metadata reports `proxy=true` (VPN, proxy or Tor signal).")
     if is_res_ptr:
         reasons.append(f"Reverse DNS `{ptr}` matches a consumer broadband naming pattern.")
     if mobile is True:
-        reasons.append("ip-api reports `mobile=true` (cellular carrier exit).")
+        reasons.append("Metadata reports `mobile=true` (cellular carrier exit).")
 
-    if is_public_relay:
+    if attempts == 0:
+        reasons.append("Address lookup only. No probes were run.")
+    elif not stable and len(unique_ips) < 2:
+        reasons.append("Stability needs at least three identical successful probes and no failures.")
+    if meta.get("lookup_error"):
+        reasons.append(meta["lookup_error"])
+    mismatch = expected_ip and any(ip != expected_ip for ip in unique_ips)
+    country = (meta.get("countryCode") or "").upper()
+    wrong_country = expected_country and country and country != expected_country
+    if mismatch:
+        reasons.append("Observed IP differs from the expected IP.")
+    if wrong_country:
+        reasons.append("Reported country differs from the expected country.")
+    if not unique_ips:
+        verdict = "PROBE_FAILED"
+    elif len(unique_ips) > 1:
+        verdict = "UNSTABLE_ROTATING"
+    elif mismatch or wrong_country:
+        verdict = "TARGET_MISMATCH"
+    elif is_public_relay:
         verdict = "PUBLIC_RELAY_REJECT"
-        suitable = False
     elif hosting is True or is_dc_ptr or is_dc_text:
         verdict = "DATACENTER_REJECT"
-        suitable = False
-    elif not stable:
-        verdict = "UNSTABLE_ROTATING"
-        suitable = False
-    elif meta.get("lookup_error") and not ptr:
-        verdict = "UNKNOWN_NEEDS_MANUAL_CHECK"
-        suitable = False
     elif proxy_flag is True:
-        verdict = "RESIDENTIAL_PROXY_FLAGGED"
-        suitable = False  # Needs manual Scamalytics check before strict registration
+        verdict = "PROXY_FLAGGED"
+    elif mobile is True:
+        verdict = "MOBILE_NETWORK"
+    elif not attempts:
+        verdict = "LOOKUP_ONLY"
+    elif not stable:
+        verdict = "INSUFFICIENT_PROBES"
+    elif (
+        meta.get("lookup_error")
+        or not public_ip(unique_ips[0])
+        or not (isp or org)
+        or any(x is not False for x in (hosting, proxy_flag, mobile))
+        or not re.fullmatch("[A-Z]{2}", country)
+        or not is_res_ptr
+    ):
+        verdict = "UNKNOWN_NEEDS_MANUAL_CHECK"
+        reasons.append("Incomplete public IP, ISP, country, risk flags or broadband PTR evidence.")
     else:
-        verdict = "CLEAN_RESIDENTIAL"
-        suitable = True
-
-    if not reasons:
-        reasons.append("Stable single exit IP with non-hosting ISP metadata.")
+        verdict = "RESIDENTIAL_CANDIDATE"
+        reasons.append("Consistent broadband signals. Ownership and reputation remain unverified.")
 
     return {
         "verdict": verdict,
-        "suitable_for_registration": suitable,
+        "passes_checks": verdict == "RESIDENTIAL_CANDIDATE",
         "stable": stable,
+        "successful_probes": len(ips) if attempts else 0,
+        "attempted_probes": attempts,
         "ptr_residential_signal": is_res_ptr,
         "reasons": reasons,
     }
 
 
 def append_ledger(ledger_path: Path, entry: Dict[str, Any]) -> None:
-    ledger_path.parent.mkdir(parents=True, exist_ok=True)
-    with ledger_path.open("a", encoding="utf-8") as fh:
+    ledger_path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+    flags = os.O_APPEND | os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK
+    with os.fdopen(os.open(ledger_path, flags, 0o600), "a", encoding="utf-8") as fh:
+        info = os.fstat(fh.fileno())
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_nlink != 1
+            or info.st_uid != os.getuid()
+            or info.st_mode & 0o077
+        ):
+            raise InputError("Ledger must be a private, single-link regular file (chmod 600).")
         fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+
+
+def canonical_ip(value: str) -> str:
+    if "%" in value:
+        raise InputError("Scoped addresses are unsupported.")
+    try:
+        return str(ipaddress.ip_address(value.strip()))
+    except ValueError:
+        raise InputError("Invalid IP address.") from None
 
 
 def cmd_check_ip(args: argparse.Namespace) -> int:
     probes: List[Dict[str, Any]] = []
     observed_ips: List[str] = []
-
-    if args.ip:
-        try:
-            ipaddress.ip_address(args.ip.strip())
-        except ValueError:
-            return fail(f"Invalid IP address: {args.ip}", as_json=args.json)
-        observed_ips = [args.ip.strip()]
-        probes = [{"attempt": 1, "ip": args.ip.strip(), "latency_ms": 0, "error": None}]
+    if not (1 <= args.repeat <= 30 and 0 <= args.interval <= 300 and 1 <= args.timeout <= 120):
+        raise InputError("Expected repeat 1–30, interval 0–300 and timeout 1–120.")
+    if args.expect_country is not None and not re.fullmatch("[A-Za-z]{2}", args.expect_country):
+        raise InputError("Expected a two-letter country code.")
+    if args.expect_country and args.no_metadata:
+        raise InputError("Country comparison requires metadata.")
+    if not re.fullmatch(r"[\w .-]{0,80}", args.label):
+        raise InputError("Use a short label without URLs or credentials.")
+    expected_ip = canonical_ip(args.expect_ip) if args.expect_ip is not None else None
+    if args.urnetwork_client_id is not None:
+        if args.proxy_user is not None or args.proxy_user_stdin or not args.urnetwork_client_id:
+            raise InputError("A hosted proxy ID selects its own credentials.")
+        match = hosted_client(args.urnetwork_client_id, args.token_env)
+        args.proxy = match["proxy_client"].get("https_proxy_url")
+        if not args.proxy or checked_url(args.proxy, proxy=True).scheme != "https":
+            raise ResponseError("Hosted proxy has no usable HTTPS URL.")
+    elif args.token_env is not None:
+        raise InputError("--token-env requires --urnetwork-client-id.")
+    if args.proxy_stdin and args.proxy_user_stdin:
+        raise InputError("Use only one stdin reader.")
+    if args.proxy_stdin:
+        args.proxy = sys.stdin.read().rstrip("\r\n")
+    if args.proxy_user_stdin:
+        args.proxy_user = sys.stdin.read().rstrip("\r\n")
+    if args.proxy_user is not None and not args.proxy:
+        raise InputError("Proxy credentials require a proxy URL.")
+    if args.label and args.proxy:
+        parts = checked_url(args.proxy, proxy=True)
+        sensitive = [parts.username, parts.password, (parts.hostname or "").split(".")[0]]
+        if args.proxy_user:
+            sensitive.extend(args.proxy_user.split(":", 1))
+        if any(v and len(v) >= 4 and v.lower() in args.label.lower() for v in sensitive):
+            raise InputError("Label contains proxy connection details.")
+    if args.ip is not None:
+        observed_ips = [canonical_ip(args.ip)]
     else:
-        repeat = max(1, int(args.repeat))
-        for i in range(repeat):
+        for i in range(args.repeat):
             ip_val, latency_ms, err = probe_exit_ip_once(
-                proxy=args.proxy,
-                proxy_user=args.proxy_user,
-                timeout=args.timeout,
-                endpoint=args.probe_url,
+                args.proxy, args.proxy_user, args.timeout, args.probe_url
             )
             probes.append({"attempt": i + 1, "ip": ip_val, "latency_ms": latency_ms, "error": err})
             if ip_val:
                 observed_ips.append(ip_val)
-            if i < repeat - 1 and args.interval > 0:
+            if i < args.repeat - 1 and args.interval > 0:
                 time.sleep(args.interval)
 
     primary_ip = observed_ips[0] if observed_ips else None
-    meta = lookup_ip_metadata(primary_ip, timeout=args.timeout) if primary_ip else {}
-    assessment = classify_exit_ip(observed_ips, meta)
+    meta = {}
+    if args.no_metadata:
+        meta = {"lookup_error": "Metadata disabled"}
+    elif primary_ip and len(set(observed_ips)) == 1:
+        meta = lookup_ip_metadata(primary_ip, timeout=args.timeout)
+    assessment = classify_exit_ip(
+        observed_ips,
+        meta,
+        attempts=len(probes),
+        expected_country=(args.expect_country or "").upper(),
+        expected_ip=expected_ip,
+    )
 
-    scamalytics_url = f"https://scamalytics.com/ip/{primary_ip}" if primary_ip else None
+    scamalytics_url = (
+        f"https://scamalytics.com/ip/{primary_ip}"
+        if primary_ip and public_ip(primary_ip) and not args.no_metadata
+        else None
+    )
     result = {
-        "ok": assessment["verdict"] != "PROBE_FAILED",
+        "ok": bool(primary_ip) and (not args.strict or assessment["passes_checks"]),
+        "schema_version": 2,
+        "mode": "lookup" if args.ip is not None else "proxy" if args.proxy else "direct",
+        "expected_country": (args.expect_country or "").upper() or None,
+        "expected_ip": expected_ip,
         "timestamp_utc": utc_now_iso(),
         "label": args.label,
-        "proxy_masked": mask_proxy_url(args.proxy) if args.proxy else "direct",
+        "proxy_masked": mask_proxy_url(args.proxy) if args.proxy else None,
         "exit_ip": primary_ip,
         "unique_ips": list(dict.fromkeys(observed_ips)),
         "probes": probes,
         "metadata": {
+            "source": meta.get("source"),
             "country": meta.get("country"),
             "country_code": meta.get("countryCode"),
             "region": meta.get("regionName"),
@@ -599,7 +747,6 @@ def cmd_check_ip(args: argparse.Namespace) -> int:
         "assessment": assessment,
         "manual_checks": {
             "scamalytics_url": scamalytics_url,
-            "recommended_fraud_score_max": 10,
         },
     }
 
@@ -609,6 +756,9 @@ def cmd_check_ip(args: argparse.Namespace) -> int:
             "label": args.label,
             "exit_ip": primary_ip,
             "stable": assessment["stable"],
+            "mobile": meta.get("mobile"),
+            "source": meta.get("source"),
+            "lookup_error": meta.get("lookup_error"),
             "country_code": meta.get("countryCode"),
             "isp": meta.get("isp"),
             "as": meta.get("as"),
@@ -616,20 +766,24 @@ def cmd_check_ip(args: argparse.Namespace) -> int:
             "hosting": meta.get("hosting"),
             "proxy": meta.get("proxy"),
             "verdict": assessment["verdict"],
-            "suitable_for_registration": assessment["suitable_for_registration"],
+            "schema_version": 2,
+            "mode": result["mode"],
+            "successful_probes": assessment["successful_probes"],
+            "attempted_probes": assessment["attempted_probes"],
+            "passes_checks": assessment["passes_checks"],
         }
         append_ledger(Path(args.ledger), ledger_entry)
         result["ledger_recorded"] = str(args.ledger)
 
     lines = [
         f"Exit IP Audit — Verdict: {assessment['verdict']}",
-        f"  Exit IP    : {primary_ip or 'NONE'} (stable={assessment['stable']}, probes={len(observed_ips)}/{len(probes)})",
+        f"  Exit IP    : {primary_ip or 'NONE'} (stable={assessment['stable']}, probes={assessment['successful_probes']}/{len(probes)})",
         f"  Location   : {meta.get('city') or '?'}, {meta.get('regionName') or '?'}, {meta.get('countryCode') or '?'}",
         f"  ISP / Org  : {meta.get('isp') or '?'} / {meta.get('org') or '?'}",
         f"  ASN        : {meta.get('as') or '?'}",
         f"  Reverse DNS: {meta.get('reverse') or '(none)'}",
         f"  Flags      : hosting={meta.get('hosting')}, proxy={meta.get('proxy')}, mobile={meta.get('mobile')}",
-        f"  Reg-Ready  : {'YES (verify fraud score <= 10)' if assessment['suitable_for_registration'] else 'NO'}",
+        f"  Checks met: {assessment['passes_checks']}",
         f"  Fraud Check: {scamalytics_url or 'N/A'}",
         "  Reasons    :",
     ]
@@ -638,123 +792,154 @@ def cmd_check_ip(args: argparse.Namespace) -> int:
         lines.append(f"  Ledger     : appended to {args.ledger}")
 
     print_output(result, args.json, lines)
-    return 0 if result["ok"] else 1
+    return 0 if result["ok"] else (3 if primary_ip else 1)
 
 
 # ---------------------------------------------------------------------------
 # 3. OpenVPN Security Auditor & Sanitizer (`ovpn-audit`)
 # ---------------------------------------------------------------------------
 
+INLINE_DATA = {
+    "ca",
+    "cert",
+    "key",
+    "extra-certs",
+    "tls-auth",
+    "tls-crypt",
+    "tls-crypt-v2",
+    "pkcs12",
+    "secret",
+    "crl-verify",
+    "dh",
+    "peer-fingerprint",
+}
+# Limit generated copies to a small client-side subset. Unknown syntax needs a human.
+CLIENT_OPTIONS = set(
+    """
+client dev dev-type proto remote remote-random remote-random-hostname resolv-retry
+nobind persist-key persist-tun cipher auth data-ciphers data-ciphers-fallback
+remote-cert-tls remote-cert-ku remote-cert-eku verify-x509-name tls-client
+tls-version-min tls-version-max tls-cipher tls-ciphersuites key-direction
+auth-nocache connect-retry connect-retry-max connect-timeout server-poll-timeout
+ping ping-restart keepalive verb mute mute-replay-warnings explicit-exit-notify
+tun-mtu mssfix sndbuf rcvbuf fast-io float reneg-sec pull route-nopull
+pull-filter auth-retry retry tls-timeout proto-force lport rport port
+""".split()
+)
+
+
 def audit_ovpn_text(text: str) -> Dict[str, Any]:
-    findings: List[Dict[str, Any]] = []
-    sanitized_lines: List[str] = []
-    in_inline_block = False
-    inline_end_tag: Optional[str] = None
+    findings = []
+    cleaned = []
+    inline = None
+    connection = False
+    blocked = False
+    text = text.removeprefix("\ufeff").replace("\r\n", "\n")
+    if not text.strip() or re.search(r"[\x00-\x08\x0b-\x1f\x7f]", text):
+        raise InputError("Empty profile or unsupported control characters.")
 
-    for line_no, raw_line in enumerate(text.splitlines(), start=1):
-        stripped = raw_line.strip()
+    def finding(line, severity, directive, reason):
+        findings.append(dict(line=line, severity=severity, directive=directive, reason=reason))
 
-        # Preserve inline certificate/key blocks (<ca>...</ca>, <cert>...</cert>, etc.) untouched
-        if in_inline_block:
-            sanitized_lines.append(raw_line)
-            if inline_end_tag and stripped.lower() == inline_end_tag:
-                in_inline_block = False
-                inline_end_tag = None
+    for number, raw in enumerate(text.split("\n"), 1):
+        line = raw.strip(" \t")
+        if len(raw.encode()) > 255:
+            raise InputError("Profile line exceeds the supported length.")
+        if inline:
+            if line == f"</{inline}>":
+                inline = None
+            elif "<" in line or ">" in line:
+                raise InputError("Malformed inline data block.")
+            cleaned.append(raw)
             continue
-
-        m_tag = re.match(r"^<([a-zA-Z0-9_-]+)>$", stripped)
-        if m_tag:
-            in_inline_block = True
-            inline_end_tag = f"</{m_tag.group(1).lower()}>"
-            sanitized_lines.append(raw_line)
+        if not line or line.startswith(("#", ";")):
+            cleaned.append(raw)
             continue
-
-        if not stripped or stripped.startswith("#") or stripped.startswith(";"):
-            sanitized_lines.append(raw_line)
-            continue
-
-        directive = stripped.split()[0].lower().lstrip("-")
-        if directive in OVPN_CRITICAL_DIRECTIVES:
-            findings.append(
-                {
-                    "line": line_no,
-                    "severity": "critical",
-                    "directive": directive,
-                    "raw": stripped,
-                    "reason": OVPN_CRITICAL_DIRECTIVES[directive],
-                }
-            )
-            sanitized_lines.append(f"# [STRIPPED BY residential-egress ovpn-audit] {raw_line}")
-        elif directive in OVPN_WARNING_DIRECTIVES:
-            findings.append(
-                {
-                    "line": line_no,
-                    "severity": "warning",
-                    "directive": directive,
-                    "raw": stripped,
-                    "reason": OVPN_WARNING_DIRECTIVES[directive],
-                }
-            )
-            sanitized_lines.append(raw_line)
+        if line == "<connection>" and not connection:
+            connection = True
+        elif line == "</connection>" and connection:
+            connection = False
+        elif line.startswith("<"):
+            if line[1:-1] not in INLINE_DATA or not line.endswith(">") or connection:
+                raise InputError("Unknown, nested or mismatched inline block.")
+            inline = line[1:-1]
         else:
-            sanitized_lines.append(raw_line)
-
-    critical_count = sum(1 for f in findings if f["severity"] == "critical")
-    warning_count = sum(1 for f in findings if f["severity"] == "warning")
+            # Quoted option names and escapes have version-specific parsing rules.
+            match = re.match(r"""^(?:"([^"]+)"|'([^']+)'|([a-zA-Z0-9_-]+))(?:[ \t]|$)""", line)
+            if not match:
+                raise InputError("Unsupported option syntax.")
+            key = next(x for x in match.groups() if x is not None).lower().removeprefix("--")
+            if key in OVPN_CRITICAL_DIRECTIVES or key in INLINE_DATA:
+                finding(
+                    number, "critical", key, OVPN_CRITICAL_DIRECTIVES.get(key, "External file reference.")
+                )
+                cleaned.append("# Removed restricted directive: " + key)
+                continue
+            if key in OVPN_WARNING_DIRECTIVES:
+                finding(number, "warning", key, OVPN_WARNING_DIRECTIVES[key])
+                cleaned.append("# Removed review directive: " + key)
+                continue
+            if key not in CLIENT_OPTIONS:
+                finding(number, "unsupported", "unknown", "Review this line manually before use.")
+                blocked = True
+        cleaned.append(raw)
+    if inline or connection:
+        raise InputError("Unclosed inline or connection block.")
     return {
-        "safe": critical_count == 0,
-        "critical_count": critical_count,
-        "warning_count": warning_count,
+        "no_flagged_options": not findings,
+        "critical_count": sum(f["severity"] == "critical" for f in findings),
+        "warning_count": sum(f["severity"] == "warning" for f in findings),
+        "unsupported_count": sum(f["severity"] == "unsupported" for f in findings),
         "findings": findings,
-        "sanitized_text": "\n".join(sanitized_lines) + ("\n" if text.endswith("\n") else ""),
+        "sanitized_text": None if blocked else "\n".join(cleaned),
     }
 
 
 def cmd_ovpn_audit(args: argparse.Namespace) -> int:
+    if args.input == "-":
+        raw = sys.stdin.buffer.read(2_097_153)
+    else:
+        with Path(args.input).open("rb") as source:
+            raw = source.read(2_097_153)
+    if len(raw) > 2_097_152:
+        raise InputError("Profile exceeds 2 MiB.")
     try:
-        if args.input == "-":
-            raw = sys.stdin.read()
-        else:
-            raw = Path(args.input).read_text(encoding="utf-8", errors="replace")
-    except Exception as exc:
-        return fail(f"Failed to read input: {exc}", as_json=args.json)
-
-    if args.base64:
-        try:
-            raw = base64.b64decode(raw.strip()).decode("utf-8", errors="replace")
-        except Exception as exc:
-            return fail(f"Failed to base64-decode input: {exc}", as_json=args.json)
-
-    audit = audit_ovpn_text(raw)
+        if args.base64:
+            raw = base64.b64decode(b"".join(raw.split()), validate=True)
+        audit = audit_ovpn_text(raw.decode("utf-8"))
+    except InputError:
+        raise
+    except ValueError:
+        raise InputError("Malformed Base64 or invalid UTF-8 profile.") from None
     sanitized_written = None
-    if args.sanitize_out:
-        out_path = Path(args.sanitize_out)
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        out_path.write_text(audit["sanitized_text"], encoding="utf-8")
-        os.chmod(out_path, 0o600)
-        sanitized_written = str(out_path)
+    output = audit["sanitized_text"]
+    if args.sanitize_out and output is not None and audit_ovpn_text(output)["no_flagged_options"]:
+        private_write(Path(args.sanitize_out), output)
+        sanitized_written = args.sanitize_out
 
     result = {
-        "ok": audit["safe"] or bool(sanitized_written),
-        "safe_as_is": audit["safe"],
+        "ok": audit["no_flagged_options"] or bool(sanitized_written),
+        "no_flagged_options": audit["no_flagged_options"],
         "critical_count": audit["critical_count"],
         "warning_count": audit["warning_count"],
+        "unsupported_count": audit["unsupported_count"],
+        "review_required": True,
         "findings": audit["findings"],
         "sanitized_out": sanitized_written,
     }
 
     lines = [
-        f"OpenVPN Config Audit — {'SAFE' if audit['safe'] else 'UNSAFE DIRECTIVES DETECTED'}",
+        f"OpenVPN Config Audit — {'NO FLAGGED OPTIONS' if audit['no_flagged_options'] else 'REVIEW FINDINGS'}",
         f"  Critical : {audit['critical_count']}",
         f"  Warnings : {audit['warning_count']}",
     ]
     for f in audit["findings"]:
         lines.append(f"  [{f['severity'].upper()}] L{f['line']} `{f['directive']}` — {f['reason']}")
     if sanitized_written:
-        lines.append(f"  Sanitized: wrote safe copy (chmod 600) to {sanitized_written}")
+        lines.append(f"  Sanitized: wrote filtered copy for review (0600) to {sanitized_written}")
 
     print_output(result, args.json, lines)
-    if not audit["safe"] and not sanitized_written:
+    if not audit["no_flagged_options"] and not sanitized_written:
         return 2
     return 0
 
@@ -763,41 +948,56 @@ def cmd_ovpn_audit(args: argparse.Namespace) -> int:
 # 4. URnetwork Operator API Client (`urnetwork ...`)
 # ---------------------------------------------------------------------------
 
+
+def private_credentials_file() -> bool:
+    try:
+        st = DEFAULT_URNETWORK_CREDS.lstat()
+        return (
+            stat.S_ISREG(st.st_mode)
+            and not st.st_mode & 0o077
+            and st.st_uid == os.getuid()
+            and st.st_nlink == 1
+            and not DEFAULT_CONFIG_DIR.is_symlink()
+        )
+    except OSError:
+        return False
+
+
 def load_urnetwork_token(explicit_env: Optional[str] = None) -> Tuple[Optional[str], Optional[str]]:
-    """Return (token, source_description)."""
-    if explicit_env:
-        val = os.environ.get(explicit_env)
-        if val:
-            return val.strip(), f"env:{explicit_env}"
-        return None, None
-    for env_name in ("URNETWORK_API_KEY", "URNETWORK_JWT"):
-        val = os.environ.get(env_name)
-        if val:
-            return val.strip(), f"env:{env_name}"
-    if DEFAULT_URNETWORK_CREDS.exists():
+    names = (explicit_env,) if explicit_env else ("URNETWORK_API_KEY", "URNETWORK_JWT")
+    for name in names:
+        value = os.environ.get(name, "").strip()
+        if value and value.isascii() and value.isprintable() and " " not in value:
+            return value, f"env:{name}"
+    if not explicit_env and private_credentials_file():
         try:
-            data = json.loads(DEFAULT_URNETWORK_CREDS.read_text(encoding="utf-8"))
+            fd = os.open(DEFAULT_URNETWORK_CREDS, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            with os.fdopen(fd, "rb") as fh:
+                info = os.fstat(fd)
+                if (
+                    not stat.S_ISREG(info.st_mode)
+                    or info.st_uid != os.getuid()
+                    or info.st_mode & 0o077
+                    or info.st_nlink != 1
+                ):
+                    return None, None
+                data = read_object(fh, 65536)
             token = data.get("api_key") or data.get("by_jwt")
-            if token:
-                return str(token).strip(), f"file:{DEFAULT_URNETWORK_CREDS}"
-        except Exception:
+            if isinstance(token, str) and re.fullmatch(r"[!-~]+", token):
+                return token, f"file:{DEFAULT_URNETWORK_CREDS}"
+        except (OSError, ValueError, RecursionError):
             pass
     return None, None
 
 
 def save_urnetwork_creds(payload: Dict[str, Any]) -> Path:
-    DEFAULT_CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-    os.chmod(DEFAULT_CONFIG_DIR, 0o700)
-    existing: Dict[str, Any] = {}
-    if DEFAULT_URNETWORK_CREDS.exists():
-        try:
-            existing = json.loads(DEFAULT_URNETWORK_CREDS.read_text(encoding="utf-8"))
-        except Exception:
-            existing = {}
-    existing.update(payload)
-    existing["updated_at_utc"] = utc_now_iso()
-    DEFAULT_URNETWORK_CREDS.write_text(json.dumps(existing, indent=2) + "\n", encoding="utf-8")
-    os.chmod(DEFAULT_URNETWORK_CREDS, 0o600)
+    # Never merge an old account's preferred API key into a new JWT login.
+    DEFAULT_CONFIG_DIR.mkdir(parents=True, mode=0o700, exist_ok=True)
+    info = DEFAULT_CONFIG_DIR.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022:
+        raise InputError("Use a private config directory owned by the current user.")
+    data = {**payload, "updated_at_utc": utc_now_iso()}
+    private_write(DEFAULT_URNETWORK_CREDS, json.dumps(data, indent=2) + "\n", replace=True)
     return DEFAULT_URNETWORK_CREDS
 
 
@@ -809,6 +1009,9 @@ def urnetwork_request(
     timeout: int = 20,
     extra_headers: Optional[Dict[str, str]] = None,
 ) -> Tuple[int, Dict[str, Any]]:
+    base = checked_url(URNETWORK_API_BASE, loopback=True)
+    if base.query:
+        raise InputError("API base cannot contain a query.")
     url = f"{URNETWORK_API_BASE}{path}"
     headers = {
         "Content-Type": "application/json",
@@ -822,50 +1025,42 @@ def urnetwork_request(
 
     data_bytes = json.dumps(body).encode("utf-8") if body is not None else None
     req = urllib.request.Request(url, data=data_bytes, headers=headers, method=method.upper())
+    client = urllib.request.build_opener(NoRedirect())
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with client.open(req, timeout=timeout) as resp:
             status = resp.getcode()
-            raw = resp.read().decode("utf-8", errors="replace")
-            return status, json.loads(raw) if raw.strip() else {}
+            return status, {} if status == 204 else read_object(resp)
     except urllib.error.HTTPError as exc:
-        raw = exc.read().decode("utf-8", errors="replace")
-        try:
-            parsed = json.loads(raw) if raw.strip() else {"error": {"message": str(exc)}}
-        except json.JSONDecodeError:
-            parsed = {"error": {"message": raw or str(exc)}}
-        return exc.code, parsed
+        with exc:
+            try:
+                return exc.code, read_object(exc)
+            except (ValueError, RecursionError):
+                return exc.code, {"error": True}
 
 
 def diagnose_urnetwork_error(status: int, resp: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     """URnetwork reports plan limits as HTTP 200 with an `error` object — check both."""
     err = resp.get("error")
-    if status >= 400 and not err:
-        err = {"message": f"HTTP {status}"}
-    if not err:
+    if (
+        200 <= status < 300
+        and (err is None or err is False)
+        and resp.get("ok") is not False
+        and resp.get("success") is not False
+    ):
         return None
-    if not isinstance(err, dict):
-        err = {"message": str(err)}
-
-    hint = "Inspect the API error message and verify credentials/parameters."
-    if err.get("upgrade_required"):
-        hint = (
-            "Plan limit reached (Free tier allows 1 active hosted proxy, ~5 creates/min, "
-            "HTTPS proxy only). Remove unused proxies via `urnetwork list` + `urnetwork remove`, "
-            "or upgrade to UR Pro (ur.io or x402 `pro_1month`). Do not retry in a tight loop."
-        )
-    elif err.get("client_limit_exceeded"):
-        hint = (
-            "Hard cap on provisioned clients reached. Release unused clients with "
-            "`urnetwork list` + `urnetwork remove` before retrying."
-        )
-    elif err.get("no_unique_supply"):
-        hint = "No unused unique exit available in that location; try a broader country/region or best-available."
-    elif err.get("rate_limited"):
-        hint = "Rate limited (proxy rotate allows 1/min, 60/day; create allows ~5/min on free). Wait before retrying."
-    elif status == 403:
-        hint = "Forbidden — ensure you are using an account JWT or API key (not a client JWT)."
-
-    return {"http_status": status, "api_error": err, "hint": hint}
+    # Avoid echoing arbitrary server messages (including reflected Authorization).
+    flags = ("upgrade_required", "client_limit_exceeded", "no_unique_supply", "rate_limited")
+    safe = {k: True for k in flags if isinstance(err, dict) and err.get(k) is True}
+    hint = "Check parameters and account state before retrying."
+    if status == 429 or safe.get("rate_limited"):
+        hint = "Rate limited. Stop and wait for the provider's retry window."
+    elif status == 402 or safe.get("upgrade_required") or safe.get("client_limit_exceeded"):
+        hint = "Plan or client limit. Inspect the account before any removal or purchase."
+    elif safe.get("no_unique_supply"):
+        hint = "No unique supply for this location."
+    elif status in (401, 403):
+        hint = "Check account JWT or API key."
+    return {"http_status": status, "api_error": safe, "hint": hint}
 
 
 def build_auth_client_payload(
@@ -882,6 +1077,16 @@ def build_auth_client_payload(
     wg_preshared_key: bool = False,
 ) -> Dict[str, Any]:
     """Construct exact OpenAPI-compliant AuthNetworkClientArgs payload."""
+    if sum(map(bool, (location_id, provider_client_id, country_code, best_available))) != 1:
+        raise InputError("Supply exactly one target.")
+    if country_code and not re.fullmatch("[A-Za-z]{2}", country_code):
+        raise InputError("Use a two-letter country code.")
+    if provider_client_id and unique_exit:
+        raise InputError("--unique-exit cannot be combined with a provider --client-id.")
+    if replace_mode and not unique_exit:
+        raise InputError("--replace-mode requires --unique-exit.")
+    if wg_preshared_key and not enable_wg:
+        raise InputError("--wg-preshared-key requires --enable-wg.")
     initial_state: Dict[str, Any] = {}
     if provider_client_id:
         initial_state["location"] = {"connect_location_id": {"client_id": provider_client_id}}
@@ -915,21 +1120,20 @@ def build_auth_client_payload(
 
 
 def sanitize_proxy_client(pc: Dict[str, Any], reveal: bool) -> Dict[str, Any]:
-    out = dict(pc)
     if reveal:
-        return out
-    token = pc.get("auth_token")
-    if token:
-        out["auth_token"] = mask_secret(token)
-    for k in ("https_proxy_url", "http_proxy_url", "socks_proxy_url"):
-        if out.get(k):
-            out[k] = mask_proxy_url(out[k], auth_token=token)
-    if isinstance(out.get("wg_config"), dict):
-        wg = dict(out["wg_config"])
-        for secret_k in ("client_private_key", "preshared_key", "config"):
-            if wg.get(secret_k):
-                wg[secret_k] = "<REDACTED — pass --reveal to print>"
-        out["wg_config"] = wg
+        return dict(pc)
+    out = {
+        k: v
+        for k, v in pc.items()
+        if k in ("http_proxy_port", "https_proxy_port", "socks_proxy_port", "keepalive_seconds")
+        and isinstance(v, int)
+    }
+    out["auth_token"] = mask_secret(pc.get("auth_token"))
+    for key in ("https_proxy_url", "http_proxy_url", "socks_proxy_url"):
+        if pc.get(key):
+            out[key] = mask_proxy_url(pc[key])
+    if pc.get("wg_config"):
+        out["wg_config"] = {"client_private_key": "<REDACTED>", "config": "<REDACTED>"}
     return out
 
 
@@ -944,84 +1148,57 @@ def format_proxy_export(
     token = pc.get("auth_token") or ""
     shown_token = token if reveal else mask_secret(token)
     host = pc.get("proxy_host") or ""
-    https_port = pc.get("https_proxy_port")
-    http_port = pc.get("http_proxy_port")
-    socks_port = pc.get("socks_proxy_port")
-    https_url = pc.get("https_proxy_url") or ""
-    http_url = pc.get("http_proxy_url") or ""
-    socks_url = pc.get("socks_proxy_url") or ""
-
-    if protocol == "socks5" and not socks_url:
-        raise ValueError("SOCKS5 proxy URL is empty (SOCKS5 requires UR Pro).")
-    if protocol == "https" and not https_url:
-        raise ValueError("HTTPS proxy URL is missing on this proxy.")
-    if protocol == "http" and not http_url:
-        raise ValueError("HTTP proxy URL is missing on this proxy.")
-
+    key = "socks" if protocol == "socks5" else protocol
+    port = pc.get(f"{key}_proxy_port")
+    uri = pc.get(f"{key}_proxy_url")
+    if not uri:
+        raise InputError("Requested proxy URL is unavailable. Check your plan and protocol.")
+    parts = checked_url(uri, proxy=True)
+    if parts.scheme != protocol and not (protocol == "socks5" and parts.scheme == "socks5h"):
+        raise InputError("Proxy protocol mismatch.")
+    if (
+        not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", host)
+        or type(port) is not int
+        or not 1 <= port <= 65535
+    ):
+        raise InputError("Missing or invalid proxy host or port.")
+    if not re.fullmatch(r"[A-Za-z0-9._~+/=-]+", token) or token.lower() in host.lower().split("."):
+        raise InputError("Missing or invalid proxy credentials.")
+    if not name.isprintable() or token in name or "://" in name:
+        raise InputError("Invalid display name.")
     if fmt == "curl":
-        if protocol == "https":
-            url = https_url if reveal else mask_proxy_url(https_url, token)
-            snippet = f'curl -s --proxy "{url}" https://api.ipify.org'
-        elif protocol == "http":
-            snippet = (
-                f'curl -s --proxy "http://{host}:{http_port}" '
-                f'--proxy-user "{shown_token}:" https://api.ipify.org'
-            )
-        else:
-            snippet = (
-                f'curl -s --proxy "socks5h://{host}:{socks_port}" '
-                f'--proxy-user "{shown_token}:" https://api.ipify.org'
-            )
+        # A curl config fragment can be saved with --out and read via curl -q -K FILE.
+        scheme = "socks5h" if protocol == "socks5" else protocol
+        snippet = "\n".join(
+            [
+                'noproxy = ""',
+                f'proxy = "{scheme}://{host}:{port}"',
+                f'proxy-user = "{shown_token}:"',
+                'url = "https://api.ipify.org"',
+            ]
+        )
     elif fmt == "clash":
+        kind = "socks5" if protocol == "socks5" else "http"
+        snippet = "\n".join(
+            [
+                f"- name: {json.dumps(name, ensure_ascii=False)}",
+                f"  type: {kind}",
+                f"  server: {json.dumps(host)}",
+                f"  port: {port}",
+                f"  username: {json.dumps(shown_token)}",
+                '  password: ""',
+            ]
+        )
         if protocol == "https":
-            # Critical: TLS=true ONLY on https_proxy_port; username=auth_token, empty password
-            snippet = "\n".join(
-                [
-                    f'- name: "{name}"',
-                    "  type: http",
-                    f"  server: {host}",
-                    f"  port: {https_port}",
-                    f'  username: "{shown_token}"',
-                    '  password: ""',
-                    "  tls: true",
-                    f"  sni: {host}",
-                    "  skip-cert-verify: false",
-                ]
-            )
-        elif protocol == "http":
-            # Critical: TLS=false on plain http_proxy_port (prevents TLS handshake failures!)
-            snippet = "\n".join(
-                [
-                    f'- name: "{name}"',
-                    "  type: http",
-                    f"  server: {host}",
-                    f"  port: {http_port}",
-                    f'  username: "{shown_token}"',
-                    '  password: ""',
-                    "  tls: false",
-                ]
-            )
+            snippet += f"\n  tls: true\n  sni: {json.dumps(host)}\n  skip-cert-verify: false"
         else:
-            snippet = "\n".join(
-                [
-                    f'- name: "{name}"',
-                    "  type: socks5",
-                    f"  server: {host}",
-                    f"  port: {socks_port}",
-                    f'  username: "{shown_token}"',
-                    '  password: ""',
-                    "  udp: true",
-                ]
-            )
+            snippet += "\n  udp: true" if protocol == "socks5" else "\n  tls: false"
     elif fmt == "shadowrocket":
-        if protocol == "https":
-            snippet = f"{name} = https, {host}, {https_port}, username={shown_token}, password="
-        elif protocol == "http":
-            snippet = f"{name} = http, {host}, {http_port}, username={shown_token}, password="
-        else:
-            snippet = f"{name} = socks5, {host}, {socks_port}, username={shown_token}, password="
+        if any(c in name for c in ",=[]#;"):
+            raise InputError("Unsupported Shadowrocket display name.")
+        snippet = f"{name} = {protocol}, {host}, {port}, username={shown_token}, password="
     else:
-        raise ValueError(f"Unsupported format: {fmt}")
+        raise InputError("Unsupported export format.")
 
     return {
         "format": fmt,
@@ -1036,18 +1213,23 @@ def cmd_urnetwork_login(args: argparse.Namespace) -> int:
     auth_code = args.code
     if args.code_stdin:
         auth_code = sys.stdin.read().strip()
-    if not auth_code:
-        return fail("Provide --code <AUTH_CODE> or --code-stdin (generate at https://ur.io/app/account/settings).", as_json=args.json)
+    if not auth_code or not auth_code.isprintable():
+        return fail(
+            "Provide --code <AUTH_CODE> or --code-stdin (generate at https://ur.io/app/account/settings).",
+            as_json=args.json,
+        )
 
     req_id = str(uuid.uuid4())
-    status, resp = urnetwork_request("POST", "/auth/code-login", body={"auth_code": auth_code, "request_id": req_id})
+    status, resp = urnetwork_request(
+        "POST", "/auth/code-login", body={"auth_code": auth_code, "request_id": req_id}
+    )
     diag = diagnose_urnetwork_error(status, resp)
     if diag:
         return fail("URnetwork code-login failed.", as_json=args.json, details=diag)
 
     by_jwt = resp.get("by_jwt")
-    if not by_jwt:
-        return fail("Response did not include by_jwt.", as_json=args.json, details={"response": resp})
+    if not isinstance(by_jwt, str) or not re.fullmatch(r"[!-~]+", by_jwt):
+        return fail("Response did not include by_jwt.", as_json=args.json)
 
     api_key = None
     api_key_id = None
@@ -1063,6 +1245,8 @@ def cmd_urnetwork_login(args: argparse.Namespace) -> int:
             return fail("Logged in, but minting API key failed.", as_json=args.json, details=k_diag)
         api_key = k_resp.get("api_key")
         api_key_id = k_resp.get("id")
+        if not isinstance(api_key, str) or not re.fullmatch(r"[!-~]+", api_key):
+            return fail("Key issuance unconfirmed. Inspect the account before retrying.", as_json=args.json)
 
     saved_path = None
     if args.save:
@@ -1090,8 +1274,15 @@ def cmd_urnetwork_login(args: argparse.Namespace) -> int:
     return 0
 
 
+def response_rows(resp, key):
+    rows = resp.get(key)
+    if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+        raise ResponseError("Missing or invalid API list. Account state is unknown.")
+    return rows
+
+
 def cmd_urnetwork_locations(args: argparse.Namespace) -> int:
-    token, _ = load_urnetwork_token(args.token_env)
+    token = load_urnetwork_token(args.token_env)[0] if args.token_env else None
     if args.query:
         body: Dict[str, Any] = {"query": args.query}
         if args.rank:
@@ -1104,7 +1295,7 @@ def cmd_urnetwork_locations(args: argparse.Namespace) -> int:
     if diag:
         return fail("Failed to query URnetwork locations.", as_json=args.json, details=diag)
 
-    locs = resp.get("locations") or []
+    locs = response_rows(resp, "locations")
     if args.type:
         locs = [x for x in locs if x.get("location_type") == args.type]
     locs.sort(key=lambda x: (bool(x.get("stable")), int(x.get("provider_count") or 0)), reverse=True)
@@ -1135,7 +1326,10 @@ def cmd_urnetwork_locations(args: argparse.Namespace) -> int:
 def cmd_urnetwork_providers(args: argparse.Namespace) -> int:
     token, _ = load_urnetwork_token(args.token_env)
     if not token:
-        return fail("URnetwork token required (set URNETWORK_API_KEY / URNETWORK_JWT or run `urnetwork login --save`).", as_json=args.json)
+        return fail(
+            "URnetwork token required (set URNETWORK_API_KEY / URNETWORK_JWT or run `urnetwork login --save`).",
+            as_json=args.json,
+        )
 
     body: Dict[str, Any] = {
         "specs": [{"location_id": args.location_id}],
@@ -1150,16 +1344,18 @@ def cmd_urnetwork_providers(args: argparse.Namespace) -> int:
     if diag:
         return fail("Failed to enumerate URnetwork providers.", as_json=args.json, details=diag)
 
-    providers = resp.get("providers") or []
+    providers = response_rows(resp, "providers")
     providers.sort(key=lambda p: (int(p.get("tier", 999)), -int(p.get("estimated_bytes_per_second") or 0)))
 
     rows = [
         {
             "client_id": p.get("client_id"),
             "tier": p.get("tier"),
-            "estimated_mbps": round((int(p.get("estimated_bytes_per_second") or 0) * 8) / 1_000_000, 2)
-            if p.get("has_estimated_bytes_per_second")
-            else None,
+            "estimated_mbps": (
+                round((int(p.get("estimated_bytes_per_second") or 0) * 8) / 1_000_000, 2)
+                if p.get("has_estimated_bytes_per_second")
+                else None
+            ),
         }
         for p in providers
     ]
@@ -1173,33 +1369,34 @@ def cmd_urnetwork_providers(args: argparse.Namespace) -> int:
 
 
 def cmd_urnetwork_create(args: argparse.Namespace) -> int:
+    payload = build_auth_client_payload(
+        location_id=args.location_id,
+        provider_client_id=args.client_id,
+        country_code=args.country,
+        best_available=args.best_available,
+        description=args.description,
+        lock_caller_ip=args.lock_caller_ip,
+        unique_exit=args.unique_exit,
+        replace_mode=args.replace_mode,
+        exit_class=args.exit_class,
+        enable_wg=args.enable_wg,
+        wg_preshared_key=args.wg_preshared_key,
+    )
+
+    if args.dry_run:
+        print_output({"ok": True, "dry_run": True, "payload": payload}, args.json)
+        return 0
     token, _ = load_urnetwork_token(args.token_env)
     if not token:
-        return fail("URnetwork token required (set URNETWORK_API_KEY / URNETWORK_JWT or run `urnetwork login --save`).", as_json=args.json)
-
-    try:
-        payload = build_auth_client_payload(
-            location_id=args.location_id,
-            provider_client_id=args.client_id,
-            country_code=args.country,
-            best_available=args.best_available,
-            description=args.description,
-            lock_caller_ip=args.lock_caller_ip,
-            unique_exit=args.unique_exit,
-            replace_mode=args.replace_mode,
-            exit_class=args.exit_class,
-            enable_wg=args.enable_wg,
-            wg_preshared_key=args.wg_preshared_key,
-        )
-    except ValueError as exc:
-        return fail(str(exc), as_json=args.json)
-
+        return fail("URnetwork token required.", as_json=args.json)
     status, resp = urnetwork_request("POST", "/network/auth-client", token=token, body=payload)
     diag = diagnose_urnetwork_error(status, resp)
     if diag:
         return fail("URnetwork proxy creation failed.", as_json=args.json, details=diag)
 
     pcr = resp.get("proxy_config_result") or {}
+    if not resp.get("client_id") or not isinstance(pcr, dict) or not pcr.get("https_proxy_url"):
+        return fail("Incomplete create response. Check urnetwork list before retrying.", as_json=args.json)
     notes: List[str] = []
     if args.enable_wg and not pcr.get("wg_config"):
         notes.append("WireGuard config was not issued (WireGuard requires UR Pro; do not retry).")
@@ -1226,7 +1423,7 @@ def cmd_urnetwork_create(args: argparse.Namespace) -> int:
         lines.append("Notes:")
         lines.extend(f"  - {n}" for n in notes)
     if not args.reveal:
-        lines.append("  (Credentials masked. Re-run with --reveal or use `urnetwork export --reveal` when importing.)")
+        lines.append("  (Credentials masked. Use urnetwork export --out to save privately.)")
 
     print_output(result, args.json, lines)
     return 0
@@ -1242,29 +1439,37 @@ def cmd_urnetwork_list(args: argparse.Namespace) -> int:
     if diag:
         return fail("Failed to list URnetwork proxies.", as_json=args.json, details=diag)
 
-    clients = resp.get("clients") or []
+    clients = response_rows(resp, "clients")
     items = []
+    plan = resp.get("plan") or {}
+    if not args.reveal:
+        plan = {k: v for k, v in plan.items() if isinstance(v, (bool, int))}
     for c in clients:
         pc = c.get("proxy_client") or {}
+        desc = c.get("description") or ""
+        if not args.reveal and ("://" in desc or (pc.get("auth_token") and pc["auth_token"] in desc)):
+            desc = "***"
         items.append(
             {
                 "client_id": c.get("client_id"),
-                "description": c.get("description"),
+                "description": desc,
                 "create_time": c.get("create_time"),
-                "pro_features": c.get("pro_features") or [],
-                "exit": c.get("exit"),
+                "pro_features": [item for item in c.get("pro_features") or [] if isinstance(item, str)],
+                "exit": {k: v for k, v in (c.get("exit") or {}).items() if k in ("country_code", "state")},
                 "proxy_client": sanitize_proxy_client(pc, reveal=args.reveal) if pc else None,
             }
         )
 
-    result = {"ok": True, "count": len(items), "plan": resp.get("plan"), "proxies": items}
+    result = {"ok": True, "count": len(items), "plan": plan, "proxies": items}
     lines = [f"URnetwork Active Hosted Proxies ({len(items)}):"]
-    if resp.get("plan"):
-        lines.append(f"  Plan: {json.dumps(resp['plan'], ensure_ascii=False)}")
+    if plan:
+        lines.append(f"  Plan: {json.dumps(plan, ensure_ascii=False)}")
     for item in items:
         pc = item["proxy_client"] or {}
         exit_info = item.get("exit") or {}
-        exit_str = f" exit={exit_info.get('country_code','?')}/{exit_info.get('state','?')}" if exit_info else ""
+        exit_str = (
+            f" exit={exit_info.get('country_code','?')}/{exit_info.get('state','?')}" if exit_info else ""
+        )
         lines.append(
             f"  - client_id={item['client_id']} | desc={item['description'] or '-'} "
             f"| https={pc.get('https_proxy_url') or '-'}{exit_str}"
@@ -1278,12 +1483,16 @@ def cmd_urnetwork_remove(args: argparse.Namespace) -> int:
     if not token:
         return fail("URnetwork token required.", as_json=args.json)
 
-    status, resp = urnetwork_request("POST", "/network/remove-client", token=token, body={"client_id": args.client_id})
+    status, resp = urnetwork_request(
+        "POST", "/network/remove-client", token=token, body={"client_id": args.client_id}
+    )
     diag = diagnose_urnetwork_error(status, resp)
     if diag:
         return fail("Failed to remove URnetwork client.", as_json=args.json, details=diag)
 
-    result = {"ok": True, "removed_client_id": args.client_id, "response": resp}
+    if status != 204 and resp.get("removed", resp.get("success")) is not True:
+        return fail("Removal was not confirmed. Check the current list before retrying.", as_json=args.json)
+    result = {"ok": True, "removed_client_id": args.client_id}
     print_output(result, args.json, [f"Removed URnetwork proxy client: {args.client_id}"])
     return 0
 
@@ -1300,40 +1509,46 @@ def cmd_urnetwork_rotate(args: argparse.Namespace) -> int:
     if diag:
         return fail("Failed to rotate unique-exit proxy.", as_json=args.json, details=diag)
 
-    result = {"ok": True, "client_id": args.client_id, "response": resp}
+    if status != 204 and resp.get("rotated", resp.get("success")) is not True:
+        return fail("Rotation was not confirmed. Check the exit before retrying.", as_json=args.json)
+    result = {"ok": True, "client_id": args.client_id}
     print_output(result, args.json, [f"Rotated unique-exit proxy {args.client_id} (allow ~20s to settle)."])
     return 0
 
 
-def cmd_urnetwork_export(args: argparse.Namespace) -> int:
-    token, _ = load_urnetwork_token(args.token_env)
+def hosted_client(client_id: str, token_env: Optional[str]) -> Dict[str, Any]:
+    """Resolve an existing proxy in memory, never creating a replacement."""
+    token, _ = load_urnetwork_token(token_env)
     if not token:
-        return fail("URnetwork token required.", as_json=args.json)
-
+        raise ResponseError("URnetwork token required.")
     status, resp = urnetwork_request("GET", "/network/proxies", token=token)
     diag = diagnose_urnetwork_error(status, resp)
     if diag:
-        return fail("Failed to fetch URnetwork proxies.", as_json=args.json, details=diag)
+        raise ResponseError("Failed to fetch URnetwork proxies. " + diag["hint"])
+    for client in response_rows(resp, "clients"):
+        if client.get("client_id") == client_id and isinstance(client.get("proxy_client"), dict):
+            return client
+    raise ResponseError("Hosted proxy client ID not found.")
 
-    match = None
-    for c in resp.get("clients") or []:
-        if c.get("client_id") == args.client_id:
-            match = c
-            break
-    if not match or not match.get("proxy_client"):
-        return fail(f"Proxy client_id not found: {args.client_id}", as_json=args.json)
 
-    try:
-        exported = format_proxy_export(
-            match["proxy_client"],
-            fmt=args.format,
-            protocol=args.protocol,
-            name=args.name or match.get("description") or "URnetwork-Residential",
-            reveal=args.reveal,
+def cmd_urnetwork_export(args: argparse.Namespace) -> int:
+    match = hosted_client(args.client_id, args.token_env)
+    exported = format_proxy_export(
+        match["proxy_client"],
+        fmt=args.format,
+        protocol=args.protocol,
+        name=args.name or match.get("description") or "URnetwork-Residential",
+        reveal=args.reveal or bool(args.out),
+    )
+
+    if args.out:
+        private_write(Path(args.out), exported["snippet"] + "\n")
+        print_output(
+            {"ok": True, "saved_to": args.out, "revealed": False, "format": args.format},
+            args.json,
+            [f"Private export written to {args.out}"],
         )
-    except ValueError as exc:
-        return fail(str(exc), as_json=args.json)
-
+        return 0
     result = {"ok": True, "client_id": args.client_id, **exported}
     lines = [
         f"# Export ({exported['format']} / {exported['protocol']}){'' if args.reveal else ' [MASKED — add --reveal for live credentials]'}",
@@ -1347,12 +1562,15 @@ def cmd_urnetwork_export(args: argparse.Namespace) -> int:
 # 5. VPN Gate (`vpngate-auto-sub` / `vpngate-home`) Asset Triage (`vpngate decide`)
 # ---------------------------------------------------------------------------
 
+
 def recommend_vpngate_mode(
     overseas: bool,
     has_vps: bool,
     has_airport: bool,
     has_cloudflare: bool,
 ) -> Dict[str, Any]:
+    if not any((overseas, has_vps, has_airport, has_cloudflare)):
+        return {"mode": None}
     if overseas:
         return {
             "mode": 3,
@@ -1362,7 +1580,7 @@ def recommend_vpngate_mode(
             "install_skill": "npx skills add erick-hj010/vpngate-auto-sub",
             "primary_script": "scripts/build_clash.py --country JP --out vpngate-jp.yaml",
             "requirements": ["Mihomo / FlClash core >= 1.19.34"],
-            "pinning_note": "Manually select one node in the residential group before registration/login.",
+            "pinning_note": "Verify the selected route before reporting a stable exit.",
         }
     if has_vps:
         return {
@@ -1377,7 +1595,7 @@ def recommend_vpngate_mode(
                 "Unrestricted outbound high TCP/UDP ports to VPN Gate nodes",
                 "Mihomo >= 1.19.34 on VPS (and OpenVPN + flock)",
             ],
-            "pinning_note": "Supports dedicated fail-closed pinned entry for login/registration sessions.",
+            "pinning_note": "Check that loss of a pinned exit fails closed.",
         }
     if has_airport:
         return {
@@ -1387,8 +1605,11 @@ def recommend_vpngate_mode(
             "upstream_repo": "https://github.com/erick-hj010/vpngate-auto-sub",
             "install_skill": "npx skills add erick-hj010/vpngate-auto-sub",
             "primary_script": "scripts/build_clash.py --country JP --out vpngate-jp.yaml + templates/airport-merge.yaml",
-            "requirements": ["Working Mihomo/Clash airport subscription", "Local client Mihomo core >= 1.19.34 (e.g. FlClash)"],
-            "pinning_note": "No dedicated fail-closed port; manually pin a single residential node before sensitive sessions.",
+            "requirements": [
+                "Working Mihomo/Clash airport subscription",
+                "Local client Mihomo core >= 1.19.34 (e.g. FlClash)",
+            ],
+            "pinning_note": "Verify route selection and fallback behavior.",
         }
     return {
         "mode": 4,
@@ -1398,10 +1619,11 @@ def recommend_vpngate_mode(
         "install_skill": "npx skills add erick-hj010/vpngate-auto-sub",
         "primary_script": "scripts/deploy_worker.py + scripts/build_clash.py",
         "requirements": [
-            "Free Cloudflare account" + (" (ready)" if has_cloudflare else " (sign up free at dash.cloudflare.com)"),
+            "Free Cloudflare account"
+            + (" (ready)" if has_cloudflare else " (sign up free at dash.cloudflare.com)"),
             "Local client Mihomo core >= 1.19.34",
         ],
-        "pinning_note": "Manually pin one node during login/registration; upgrade to Mode 2 if you want unattended 24/7 harvesting.",
+        "pinning_note": "Check account limits before deployment.",
     }
 
 
@@ -1412,6 +1634,18 @@ def cmd_vpngate_decide(args: argparse.Namespace) -> int:
         has_airport=args.has_airport,
         has_cloudflare=args.has_cloudflare,
     )
+    if rec["mode"] is None:
+        print_output(
+            {
+                "ok": False,
+                "mode": None,
+                "error": "No confirmed deployment asset.",
+                "options": ["--overseas", "--has-vps", "--has-airport", "--has-cloudflare"],
+            },
+            args.json,
+            ["Confirm client connectivity or a deployment asset first."],
+        )
+        return 2
     result = {"ok": True, **rec}
     lines = [
         f"VPN Gate Recommended Deployment — Mode {rec['mode']}: {rec['name']}",
@@ -1431,8 +1665,9 @@ def cmd_vpngate_decide(args: argparse.Namespace) -> int:
 # Argument Parser
 # ---------------------------------------------------------------------------
 
+
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
+    parser = CLIParser(
         prog="egress.py",
         description="Residential Egress CLI — deterministic helper for URnetwork, VPN Gate, and exit IP verification.",
     )
@@ -1440,16 +1675,35 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
 
     # doctor
-    p_doc = sub.add_parser("doctor", help="Check local tools, Mihomo >= 1.19.34, auth state, and installed skills.")
+    p_doc = sub.add_parser(
+        "doctor", help="Check local tools, Mihomo >= 1.19.34, auth state, and installed skills."
+    )
     p_doc.add_argument("--json", action="store_true", help="Output structured JSON.")
     p_doc.set_defaults(func=cmd_doctor)
 
     # check-ip
-    p_ip = sub.add_parser("check-ip", help="Verify exit IP stability, ISP/hosting/proxy flags, PTR, and record ledger.")
-    p_ip.add_argument("--proxy", help="Proxy URL (https://..., http://host:port, socks5h://host:port).")
-    p_ip.add_argument("--proxy-user", help='Proxy auth "TOKEN:" (passed via curl stdin config, hidden from ps).')
-    p_ip.add_argument("--ip", help="Inspect a known IP directly without probing through a proxy.")
-    p_ip.add_argument("--repeat", type=int, default=3, help="Number of exit probes to detect rotation (default: 3).")
+    p_ip = sub.add_parser(
+        "check-ip", help="Verify exit IP stability, ISP/hosting/proxy flags, PTR, and record ledger."
+    )
+    route = p_ip.add_mutually_exclusive_group()
+    route.add_argument("--proxy", help="Non-secret proxy URL. For secrets use --proxy-stdin.")
+    route.add_argument("--proxy-stdin", action="store_true", help="Read a proxy URL from stdin.")
+    route.add_argument(
+        "--urnetwork-client-id",
+        help="Check an existing hosted HTTPS proxy by ID without exporting credentials.",
+    )
+    p_ip.add_argument("--token-env", help="Select an account token for --urnetwork-client-id.")
+    route.add_argument("--ip", help="Inspect an IP without measuring stability.")
+    auth = p_ip.add_mutually_exclusive_group()
+    auth.add_argument("--proxy-user", help="Legacy user:password (visible in argv).")
+    auth.add_argument("--proxy-user-stdin", action="store_true", help="Read user:password from stdin.")
+    p_ip.add_argument("--expect-country", help="Compare the reported country with a two-letter code.")
+    p_ip.add_argument("--expect-ip", help="Compare with a previously observed IP.")
+    p_ip.add_argument("--no-metadata", action="store_true", help="Disable IPQuery and reverse DNS.")
+    p_ip.add_argument("--strict", action="store_true", help="Exit 3 unless every evidence check passes.")
+    p_ip.add_argument(
+        "--repeat", type=int, default=3, help="Number of exit probes to detect rotation (default: 3)."
+    )
     p_ip.add_argument("--interval", type=float, default=1.5, help="Seconds between probes (default: 1.5).")
     p_ip.add_argument("--timeout", type=int, default=15, help="Per-probe timeout in seconds (default: 15).")
     p_ip.add_argument(
@@ -1463,10 +1717,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_ip.set_defaults(func=cmd_check_ip)
 
     # ovpn-audit
-    p_ovpn = sub.add_parser("ovpn-audit", help="Audit (and optionally sanitize) an .ovpn config for unsafe directives.")
+    p_ovpn = sub.add_parser(
+        "ovpn-audit", help="Audit (and optionally sanitize) an .ovpn config for unsafe directives."
+    )
     p_ovpn.add_argument("input", help="Path to .ovpn file or '-' for stdin.")
-    p_ovpn.add_argument("--base64", action="store_true", help="Base64-decode input first (e.g. VPN Gate CSV column).")
-    p_ovpn.add_argument("--sanitize-out", help="Write a stripped safe copy (chmod 600) to this path.")
+    p_ovpn.add_argument(
+        "--base64", action="store_true", help="Base64-decode input first (e.g. VPN Gate CSV column)."
+    )
+    p_ovpn.add_argument("--sanitize-out", help="Write a new filtered copy for review (0600).")
     p_ovpn.add_argument("--json", action="store_true", help="Output structured JSON.")
     p_ovpn.set_defaults(func=cmd_ovpn_audit)
 
@@ -1475,27 +1733,44 @@ def build_parser() -> argparse.ArgumentParser:
     ur_sub = p_ur.add_subparsers(dest="ur_cmd", required=True)
 
     p_ur_login = ur_sub.add_parser("login", help="Exchange 5-minute auth code for JWT and optional API key.")
-    p_ur_login.add_argument("--code", help="Short-lived auth code from https://ur.io/app/account/settings.")
-    p_ur_login.add_argument("--code-stdin", action="store_true", help="Read auth code from stdin (safer than argv).")
-    p_ur_login.add_argument("--mint-api-key", action="store_true", help="Also create a long-lived urn_... API key.")
-    p_ur_login.add_argument("--key-name", default="residential-egress-agent", help="Label for minted API key.")
-    p_ur_login.add_argument("--save", action="store_true", help=f"Save credentials (chmod 600) to {DEFAULT_URNETWORK_CREDS}.")
+    code_input = p_ur_login.add_mutually_exclusive_group(required=True)
+    code_input.add_argument("--code", help="Short-lived auth code from https://ur.io/app/account/settings.")
+    code_input.add_argument(
+        "--code-stdin", action="store_true", help="Read auth code from stdin (safer than argv)."
+    )
+    p_ur_login.add_argument(
+        "--mint-api-key", action="store_true", help="Also create a long-lived urn_... API key."
+    )
+    p_ur_login.add_argument(
+        "--key-name", default="residential-egress-agent", help="Label for minted API key."
+    )
+    p_ur_login.add_argument(
+        "--save", action="store_true", help=f"Save credentials (chmod 600) to {DEFAULT_URNETWORK_CREDS}."
+    )
     p_ur_login.add_argument("--reveal", action="store_true", help="Print unmasked JWT/API key.")
     p_ur_login.add_argument("--json", action="store_true", help="Output structured JSON.")
     p_ur_login.set_defaults(func=cmd_urnetwork_login)
 
     p_ur_locs = ur_sub.add_parser("locations", help="Search or list active URnetwork provider locations.")
     p_ur_locs.add_argument("--query", help="Search query (e.g. 'United States', 'Japan', 'Tokyo').")
-    p_ur_locs.add_argument("--type", choices=["country", "region", "city"], help="Filter by exact location_type.")
+    p_ur_locs.add_argument(
+        "--type", choices=["country", "region", "city"], help="Filter by exact location_type."
+    )
     p_ur_locs.add_argument("--rank", choices=["quality", "speed"], default="quality", help="Ranking bucket.")
     p_ur_locs.add_argument("--limit", type=int, default=20, help="Maximum locations to display.")
     p_ur_locs.add_argument("--token-env", help="Optional custom env var name holding URnetwork token.")
     p_ur_locs.add_argument("--json", action="store_true", help="Output structured JSON.")
     p_ur_locs.set_defaults(func=cmd_urnetwork_locations)
 
-    p_ur_prov = ur_sub.add_parser("providers", help="Enumerate individual providers in a location for pinning.")
-    p_ur_prov.add_argument("--location-id", required=True, help="Target location_id from `urnetwork locations`.")
-    p_ur_prov.add_argument("--count", type=int, default=10, help="Number of providers to sample (default: 10).")
+    p_ur_prov = ur_sub.add_parser(
+        "providers", help="Enumerate individual providers in a location for pinning."
+    )
+    p_ur_prov.add_argument(
+        "--location-id", required=True, help="Target location_id from `urnetwork locations`."
+    )
+    p_ur_prov.add_argument(
+        "--count", type=int, default=10, help="Number of providers to sample (default: 10)."
+    )
     p_ur_prov.add_argument("--rank", choices=["quality", "speed"], default="quality", help="Ranking mode.")
     p_ur_prov.add_argument("--exclude", nargs="*", help="Provider client_ids to exclude.")
     p_ur_prov.add_argument("--token-env", help="Optional custom env var name holding URnetwork token.")
@@ -1505,16 +1780,37 @@ def build_parser() -> argparse.ArgumentParser:
     p_ur_create = ur_sub.add_parser("create", help="Provision a hosted URnetwork residential proxy.")
     loc_group = p_ur_create.add_mutually_exclusive_group(required=True)
     loc_group.add_argument("--location-id", help="Country/region/city location_id.")
-    loc_group.add_argument("--client-id", help="Pin to a specific provider client_id (from `urnetwork providers`).")
+    loc_group.add_argument(
+        "--client-id", help="Pin to a specific provider client_id (from `urnetwork providers`)."
+    )
     loc_group.add_argument("--country", help="Two-letter ISO country code (e.g. US, JP, GB).")
-    loc_group.add_argument("--best-available", action="store_true", help="Let URnetwork pick best available location.")
+    loc_group.add_argument(
+        "--best-available", action="store_true", help="Let URnetwork pick best available location."
+    )
+    p_ur_create.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Preview the payload offline without authentication or changes.",
+    )
     p_ur_create.add_argument("--description", default="residential-egress", help="Device label.")
-    p_ur_create.add_argument("--lock-caller-ip", action="store_true", help="Restrict proxy access to caller's IP subnet.")
-    p_ur_create.add_argument("--unique-exit", action="store_true", help="UR Pro: dedicate one unique exit IP.")
-    p_ur_create.add_argument("--replace-mode", choices=["auto", "manual", "strict"], help="UR Pro: unique_exit_replace mode.")
-    p_ur_create.add_argument("--exit-class", choices=["residential"], help="UR Pro: require residential exit class.")
-    p_ur_create.add_argument("--enable-wg", action="store_true", help="UR Pro: also generate WireGuard config.")
-    p_ur_create.add_argument("--wg-preshared-key", action="store_true", help="UR Pro: include WireGuard preshared key.")
+    p_ur_create.add_argument(
+        "--lock-caller-ip", action="store_true", help="Restrict proxy access to caller's IP subnet."
+    )
+    p_ur_create.add_argument(
+        "--unique-exit", action="store_true", help="UR Pro: dedicate one unique exit IP."
+    )
+    p_ur_create.add_argument(
+        "--replace-mode", choices=["auto", "manual", "strict"], help="UR Pro: unique_exit_replace mode."
+    )
+    p_ur_create.add_argument(
+        "--exit-class", choices=["residential"], help="UR Pro: require residential exit class."
+    )
+    p_ur_create.add_argument(
+        "--enable-wg", action="store_true", help="UR Pro: also generate WireGuard config."
+    )
+    p_ur_create.add_argument(
+        "--wg-preshared-key", action="store_true", help="UR Pro: include WireGuard preshared key."
+    )
     p_ur_create.add_argument("--token-env", help="Optional custom env var name holding URnetwork token.")
     p_ur_create.add_argument("--reveal", action="store_true", help="Show unmasked credentials.")
     p_ur_create.add_argument("--json", action="store_true", help="Output structured JSON.")
@@ -1538,23 +1834,39 @@ def build_parser() -> argparse.ArgumentParser:
     p_ur_rot.add_argument("--json", action="store_true", help="Output structured JSON.")
     p_ur_rot.set_defaults(func=cmd_urnetwork_rotate)
 
-    p_ur_exp = ur_sub.add_parser("export", help="Export proxy snippet for curl, Clash/Mihomo, or Shadowrocket.")
+    p_ur_exp = ur_sub.add_parser(
+        "export", help="Export proxy snippet for curl, Clash/Mihomo, or Shadowrocket."
+    )
     p_ur_exp.add_argument("--client-id", required=True, help="Proxy client ID to export.")
     p_ur_exp.add_argument("--format", choices=["curl", "clash", "shadowrocket"], required=True)
     p_ur_exp.add_argument("--protocol", choices=["https", "http", "socks5"], default="https")
     p_ur_exp.add_argument("--name", help="Display name in exported client config.")
     p_ur_exp.add_argument("--token-env", help="Optional custom env var name holding URnetwork token.")
-    p_ur_exp.add_argument("--reveal", action="store_true", help="Include raw auth token in exported snippet.")
+    output = p_ur_exp.add_mutually_exclusive_group()
+    output.add_argument("--out", help="Save live credentials to a new private file without printing them.")
+    output.add_argument("--reveal", action="store_true", help="Include raw auth token in exported snippet.")
     p_ur_exp.add_argument("--json", action="store_true", help="Output structured JSON.")
     p_ur_exp.set_defaults(func=cmd_urnetwork_export)
 
     # vpngate
-    p_vg = sub.add_parser("vpngate", help="Asset-triage helper for erick-hj010/vpngate-auto-sub (vpngate-home).")
+    p_vg = sub.add_parser(
+        "vpngate", help="Asset-triage helper for erick-hj010/vpngate-auto-sub (vpngate-home)."
+    )
     vg_sub = p_vg.add_subparsers(dest="vg_cmd", required=True)
-    p_vg_dec = vg_sub.add_parser("decide", help="Pick the right deployment mode (1-4) from available user assets.")
-    p_vg_dec.add_argument("--overseas", action="store_true", help="User is outside restricted networks (direct OpenVPN works).")
-    p_vg_dec.add_argument("--has-vps", action="store_true", help="User has a foreign Linux VPS (512MB+, open outbound ports).")
-    p_vg_dec.add_argument("--has-airport", action="store_true", help="User has an existing working Clash/Mihomo proxy subscription.")
+    p_vg_dec = vg_sub.add_parser(
+        "decide", help="Pick the right deployment mode (1-4) from available user assets."
+    )
+    p_vg_dec.add_argument(
+        "--overseas", action="store_true", help="User is outside restricted networks (direct OpenVPN works)."
+    )
+    p_vg_dec.add_argument(
+        "--has-vps", action="store_true", help="User has a foreign Linux VPS (512MB+, open outbound ports)."
+    )
+    p_vg_dec.add_argument(
+        "--has-airport",
+        action="store_true",
+        help="User has an existing working Clash/Mihomo proxy subscription.",
+    )
     p_vg_dec.add_argument("--has-cloudflare", action="store_true", help="User has a free Cloudflare account.")
     p_vg_dec.add_argument("--json", action="store_true", help="Output structured JSON.")
     p_vg_dec.set_defaults(func=cmd_vpngate_decide)
@@ -1562,10 +1874,36 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+class CLIParser(argparse.ArgumentParser):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, allow_abbrev=False, **kwargs)
+
+    def error(self, message):
+        raise InputError("Invalid arguments. See the subcommand --help for usage.")
+
+
 def main(argv: Optional[List[str]] = None) -> int:
-    parser = build_parser()
-    args = parser.parse_args(argv)
-    return int(args.func(args))
+    argv = sys.argv[1:] if argv is None else argv
+    as_json = "--json" in argv
+    try:
+        args = build_parser().parse_args(argv)
+        for field in ("count", "limit"):
+            value = getattr(args, field, None)
+            if value is not None and not 1 <= value <= 1000:
+                raise InputError("Use a count or limit between 1 and 1000.")
+        return int(args.func(args))
+    except InputError as exc:
+        return fail(str(exc), as_json, code=2)
+    except ResponseError as exc:
+        return fail(str(exc), as_json)
+    except FileExistsError:
+        return fail("Output already exists. Choose a new path.", as_json)
+    except (OSError, http.client.HTTPException, ValueError, AttributeError, TypeError, RecursionError) as exc:
+        return fail(
+            "I/O or response failure. Check account state before repeating a change.",
+            as_json,
+            details={"type": type(exc).__name__},
+        )
 
 
 if __name__ == "__main__":

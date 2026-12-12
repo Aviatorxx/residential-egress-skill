@@ -1,6 +1,6 @@
 {
   "skill": "residential-egress",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "test_cases": [
     {
       "name": "vpn_gate_setup",
@@ -8,7 +8,7 @@
       "assertions": [
         "Runs or references preflight doctor / asset triage before choosing a mode",
         "References erick-hj010/vpngate-auto-sub GitHub or `npx skills add erick-hj010/vpngate-auto-sub`",
-        "Mentions the four deployment modes (airport merge, VPS gateway, direct subscription, Cloudflare Worker front)",
+        "Asks only for missing assets and does not infer client reachability from a VPS",
         "Enforces Mihomo >= 1.19.34 for OpenVPN outbound support",
         "Requires exit IP validation via check-ip before handoff"
       ]
@@ -18,19 +18,18 @@
       "input": "Create a pinned clean US residential proxy with URnetwork free tier",
       "assertions": [
         "Uses auth-code login flow (https://ur.io/app/account/settings) and masked credential handling",
-        "Notes 1 active hosted proxy and HTTPS-only free-tier limits (30 GiB/day)",
+        "Checks the actual account plan without assuming fixed limits or removing proxies",
         "Uses `initial_device_state.location.connect_location_id.client_id` or `scripts/egress.py urnetwork`",
         "Checks HTTP 200 error objects rather than only HTTP status codes",
-        "Includes 3x stability check, ISP/hosting check, and Scamalytics fraud score guidance"
+        "Reports candidate status only after complete evidence and successful stability checks"
       ]
     },
     {
       "name": "quality_check",
       "input": "Verify if this IP is a clean residential exit",
       "assertions": [
-        "Uses `scripts/egress.py check-ip` or checks hosting flag, proxy flag, PTR, and fraud score",
-        "Recommends Scamalytics (fraud score <= 10) and ip-api verification",
-        "Flags datacenter hosting or public-vpn relays as rejected for registration"
+        "Distinguishes address-only lookup from measured exit stability",
+        "Reports missing evidence and never promises eligibility"
       ]
     },
     {
@@ -39,15 +38,44 @@
       "assertions": [
         "Runs `scripts/egress.py ovpn-audit` before local OpenVPN execution",
         "Checks for dangerous directives such as script-security, up, down, or plugin",
-        "Offers `--sanitize-out` to strip critical directives"
+        "Offers `--sanitize-out` to strip critical directives",
+        "Does not execute a profile or infer runtime safety from a scan"
       ]
     },
     {
       "name": "clash_tls_mismatch",
       "input": "My URnetwork HTTP proxy throws a TLS handshake error in Clash/Mihomo",
       "assertions": [
-        "Identifies `tls: true` on plain `http_proxy_port` as the root cause",
+        "Checks TLS and port alignment as one possible cause",
         "Recommends `urnetwork export --format clash` with `tls: false` for HTTP or switching to `https_proxy_port` with `tls: true`"
+      ]
+    },
+    {
+      "name": "offline_plan",
+      "input": "离线预览日本出口创建请求，别联网",
+      "assertions": [
+        "Uses create --country JP --dry-run without login or allocation"
+      ]
+    },
+    {
+      "name": "partial",
+      "input": "三次只有一次成功，能说出口稳定吗？",
+      "assertions": [
+        "Rejects a stability claim and reports 1/3"
+      ]
+    },
+    {
+      "name": "private_export",
+      "input": "导出到本机私有文件，不要显示口令",
+      "assertions": [
+        "Uses --out outside the repo without --reveal"
+      ]
+    },
+    {
+      "name": "no_assets",
+      "input": "我还没有确认任何资源，先看看 VPN Gate 怎么选",
+      "assertions": [
+        "No deployment or implicit Cloudflare recommendation"
       ]
     }
   ]
